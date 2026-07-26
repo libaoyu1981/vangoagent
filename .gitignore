@@ -7,8 +7,8 @@ __pycache__/
 node_modules/
 dist/
 build/
-data/
-logs/
+/data/
+/logs/
 *.lic
 *.pem
 *.key
