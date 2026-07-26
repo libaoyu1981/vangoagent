@@ -150,6 +150,10 @@ def verify(
         if not path.is_file() or path.is_symlink():
             continue
         relative = _relative(root, path)
+        # A local checkout's Git object database is not release content. It is
+        # present in CI after checkout and can contain large binary pack files.
+        if relative == ".git" or relative.startswith(".git/"):
+            continue
         # The public verifier carries its own forbidden-pattern definitions.
         # Scanning those literal detector expressions would be a false positive.
         if relative == "tools/release/verify_public_tree.py":
