@@ -27,6 +27,8 @@ publish checklist.
 - Vulnerability-report contact: `license-authority@vangosoft.com`.
 - Third-party notice texts in `THIRD-PARTY-NOTICES/`.
 - Python, Node.js and JVM SBOM evidence in `sbom/`; see `sbom/README.md`.
+- Community source-tree export provenance in
+  `release/COMMUNITY-EXPORT-MANIFEST.json`.
 - A GitHub Actions public-tree, Python, Web and JVM build gate in
   `.github/workflows/community-release-gate.yml`.
 

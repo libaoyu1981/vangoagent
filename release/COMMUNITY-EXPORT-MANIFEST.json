@@ -8974,8 +8974,7 @@
     "yudao/ruoyi-vue-pro/yudao-ui/yudao-ui-admin-vben/README.md",
     "yudao/ruoyi-vue-pro/yudao-ui/yudao-ui-admin-vue2/README.md",
     "yudao/ruoyi-vue-pro/yudao-ui/yudao-ui-admin-vue3/README.md",
-    "yudao/ruoyi-vue-pro/yudao-ui/yudao-ui-mall-uniapp/README.md",
-    "项目简报-vangoagent-2026-07-24.md"
+    "yudao/ruoyi-vue-pro/yudao-ui/yudao-ui-mall-uniapp/README.md"
   ],
   "excluded_source_paths": [
     "app/licensing/__init__.py",
@@ -9751,5 +9750,5 @@
     "yudao/ruoyi-vue-pro/yudao-module-vango-license/src/test/java/com/vango/license/service/InstallationIdentityServiceTest.java",
     "yudao/ruoyi-vue-pro/yudao-module-vango-license/src/test/java/com/vango/license/service/LicenseStoreTest.java"
   ],
-  "manifest_sha256": "accc47850f683d0e88c0c725dbd99c3d2ed26310dad64504182b83a5b99db807"
+  "manifest_sha256": "26d0341ee1825279a4e00102b1967bfaccef19db7289fb0030d00ba2df56eafc"
 }
