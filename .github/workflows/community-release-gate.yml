@@ -1,0 +1,51 @@
+name: community-release-gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  public-tree:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/release/verify_public_tree.py . --require-release-metadata
+      - run: python -m compileall -q app/edition app/community_edition
+  python-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run pytest tests/test_community_edition.py -q
+  web-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: corepack enable
+      - working-directory: web
+        run: corepack pnpm install --frozen-lockfile --ignore-scripts
+      - working-directory: web
+        run: corepack pnpm -r run --if-present stub
+      - working-directory: web
+        run: corepack pnpm run build:agent-web
+  jvm-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'maven'
+      - working-directory: yudao/ruoyi-vue-pro
+        run: mvn -DskipTests package

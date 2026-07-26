@@ -1,0 +1,39 @@
+package cn.iocoder.yudao.module.mdm.controller.admin.gun.vo;
+
+import cn.idev.excel.annotation.ExcelProperty;
+import cn.iocoder.yudao.framework.excel.core.annotations.DictFormat;
+import cn.iocoder.yudao.framework.excel.core.convert.DictConvert;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+@Data
+@Builder
+@AllArgsConstructor
+@NoArgsConstructor
+public class GunImportExcelVO {
+
+    @ExcelProperty("油枪编码")
+    private String gunCode;
+
+    @ExcelProperty("油枪序号")
+    private String gunSeq;
+
+    @ExcelProperty("油站编码")
+    private String stationCode;
+
+    @ExcelProperty("油罐编码")
+    private String tankCode;
+
+    @ExcelProperty("油品编码")
+    private String oilCode;
+
+    @ExcelProperty("交投零管名称")
+    private String jtglName;
+
+    @ExcelProperty(value = "状态", converter = DictConvert.class)
+    @DictFormat("common_status")
+    private Integer status;
+
+}

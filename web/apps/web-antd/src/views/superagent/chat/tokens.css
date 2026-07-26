@@ -1,0 +1,150 @@
+/**
+ * VangoAgent 全屏页设计 token 层（Phase 1 建立，值对标 ArkClaw 实测，见重构方案 4.2 与附录 B）。
+ * 底层引用 vben HSL 变量（default.css / dark.css）；.sa-page 同时挂 .light 类，
+ * 借 design-tokens 的 `.light {}` 类选择器把亮色变量作用域化到本页子树（D1 亮色锁定，
+ * 不碰全局偏好、不影响管理壳）。已知残留（全局偏好为 dark 时，当前团队偏好 light 零实害）：
+ * ① antd 组件算法与 highlight.js 主题仍跟全局；② 移动端 a-drawer teleport 到 body、
+ * 逃逸本页 light 作用域（Phase 2 设 getContainer 收口）；③ Tailwind dark: 变体按
+ * `.dark *` 匹配会穿透进来 —— 本页组件禁用 dark: 变体，暗色语义一律走 hsl 变量。
+ */
+.sa-page {
+  /* 字体：ArkClaw 同款栈（Windows 落微软雅黑）；UI 13px / 内容 16px 双轨 */
+  --sa-font:
+    Roboto, Helvetica, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    Arial, sans-serif;
+  --sa-fs-ui: 13px;
+  --sa-fs-content: 16px;
+  --sa-lh-content: 24px;
+
+  /* 文本三级：alpha 阶梯（ArkClaw 核心手法：1 / 0.55 / 0.35） */
+  --sa-text-1: hsl(var(--foreground));
+  --sa-text-2: hsl(var(--foreground) / 0.72);
+  --sa-text-3: hsl(var(--foreground) / 0.68);
+
+  /* 表面与边框 */
+  --sa-bg: hsl(var(--background));
+  --sa-bg-deep: hsl(var(--background-deep));
+  --sa-surface: hsl(var(--card));
+  --sa-sunk: hsl(var(--foreground) / 0.04);
+  --sa-border: hsl(var(--foreground) / 0.08);
+  --sa-border-strong: hsl(var(--foreground) / 0.15);
+
+  /* 强调：D2 中性黑灰（错误/警告等语义色照旧走 --destructive / 硬编码语义 token） */
+  --sa-accent: hsl(var(--foreground));
+  --sa-accent-fg: hsl(var(--background));
+
+  /* 圆角三档 / 助手消息块间距 */
+  --sa-r-s: 8px;
+  --sa-r-m: 12px;
+  --sa-r-l: 16px;
+  --sa-gap-block: 12px;
+
+  /* design-tokens 的 .light 块漏声明 --destructive（Phase 1 审查 #5）：此处按亮色默认值补上，
+     html.dark 时本页错误红不再渗入暗色值 */
+  --destructive: 359.33 100% 65.1%;
+
+  font-family: var(--sa-font);
+  font-size: var(--sa-fs-ui);
+  color: var(--sa-text-1);
+}
+
+/* ---- 共用原子（MessageItem 与 ChatComposer 都渲染附件 chip，收敛在此避免双份 scoped 拷贝） ---- */
+.sa-page .sa-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  /* 消息体/输入区都是 flex gap 布局，chip 行不再自带外距 */
+  margin-top: 0;
+}
+
+.sa-page .sa-atts--compose {
+  margin-top: 0;
+}
+
+.sa-page .sa-att {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+  background: hsl(var(--muted));
+  border-radius: var(--sa-r-s);
+}
+
+.sa-page .sa-att__del {
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  color: hsl(var(--muted-foreground));
+  cursor: pointer;
+  background: none;
+  border: none;
+}
+
+.sa-page .sa-att__del:hover {
+  color: hsl(var(--destructive, 0 70% 50%));
+}
+
+/* ---- 正文（MarkdownView）微调：链接色 + 行内 code chip ----
+   必须全局写：MarkdownView 根节点 display:contents、class 经 $attrs 落内层 .markdown-view，
+   父组件 scoped :deep 的 scope 属性只在子组件根上，选择器永不命中（HEAD 时代即如此的死规则，此处转正） */
+.sa-page .sa-md a {
+  color: hsl(var(--primary));
+}
+
+.sa-page .sa-md :not(.md-code) > code {
+  padding: 1px 5px;
+  background: hsl(var(--muted));
+  border-radius: 4px;
+}
+
+/* ---- 表格视觉对齐 ArkClaw（仅本页作用域，不伤 yudao 端 MarkdownView 消费方）----
+   实测规格：cell 14px / padding 12 / lh 21；表头 700 无底色；斑马纹 ~2% 黑；去单元格描边 */
+.sa-page .markdown-view table {
+  margin: 12px 0;
+}
+
+.sa-page .markdown-view th,
+.sa-page .markdown-view td {
+  padding: 10px 12px;
+  font-size: 14px;
+  line-height: 21px;
+  border: none;
+}
+
+.sa-page .markdown-view th {
+  font-weight: 700;
+  /* sticky 表头需要不透明底：用页面底色（而非 muted 灰块） */
+  background: var(--sa-bg);
+}
+
+.sa-page .markdown-view thead th {
+  box-shadow: inset 0 -1px 0 var(--sa-border-strong);
+}
+
+.sa-page .markdown-view tbody tr:nth-child(even) {
+  background: hsl(var(--foreground) / 0.025);
+}
+
+.sa-page .markdown-view tbody tr:hover {
+  background: hsl(var(--foreground) / 0.05);
+}
+
+/* ---- 代码块视觉对齐 ArkClaw：顶栏 padding 8×16 无底色 + 下分隔线；体 13px/24 padding 16 ---- */
+.sa-page .markdown-view .md-code {
+  margin: 12px 0;
+  border-color: var(--sa-border-strong);
+}
+
+.sa-page .markdown-view .md-code__bar {
+  padding: 8px 16px;
+  background: transparent;
+  border-bottom: 1px solid var(--sa-border);
+}
+
+.sa-page .markdown-view .md-code code.hljs {
+  padding: 16px;
+  font-size: 13px;
+  line-height: 24px;
+}

@@ -1,0 +1,6 @@
+{
+  "jdbcUrl": "jdbc:oracle:thin:@host:1521:server",
+  "user": "readonly_user",
+  "password": "change_me",
+  "schema": "xybxl"
+}

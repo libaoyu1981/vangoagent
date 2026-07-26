@@ -1,0 +1,55 @@
+p, admin, *, *, *
+p, super_admin, *, *, *
+p, analyst, biao, tool:notice_search, use
+p, analyst, biao, tool:notice_stats, use
+p, analyst, biao, tool:notice_report, use
+p, analyst, biao, tool:task, use
+p, analyst, biao, tool:notice_budget, use
+p, analyst, biao, tool:run_skill_script, use
+p, analyst, biao, tool:server_datetime, use
+p, viewer, biao, tool:notice_search, use
+p, viewer, biao, tool:notice_report, use
+p, viewer, biao, tool:notice_budget, use
+p, viewer, biao, tool:server_datetime, use
+p, analyst, biao, tool:activate_skill, use
+p, viewer, biao, tool:activate_skill, use
+p, analyst, biao, tool:remember, use
+p, viewer, biao, tool:remember, use
+p, analyst, yanchang, tool:yc_weigh_stats, use
+p, analyst, yanchang, tool:yc_weighbill_write, use
+p, analyst, yanchang, tool:yc_plan_stats, use
+p, analyst, yanchang, tool:yc_record_plan, use
+p, analyst, yanchang, tool:run_skill_script, use
+p, analyst, yanchang, tool:server_datetime, use
+p, analyst, yanchang, tool:task, use
+p, analyst, yanchang, tool:activate_skill, use
+p, analyst, yanchang, tool:remember, use
+p, analyst, jianyan, tool:run_skill_script, use
+p, analyst, jianyan, tool:activate_skill, use
+p, analyst, jianyan, tool:server_datetime, use
+p, analyst, jianyan, tool:task, use
+p, analyst, jianyan, tool:remember, use
+p, analyst, baixingle, tool:run_skill_script, use
+p, analyst, baixingle, tool:activate_skill, use
+p, analyst, baixingle, tool:server_datetime, use
+p, analyst, baixingle, tool:task, use
+p, analyst, baixingle, tool:remember, use
+p, analyst, crm, tool:crm_marketing_analyze, use
+p, analyst, crm, tool:activate_skill, use
+p, analyst, crm, tool:server_datetime, use
+p, analyst, crm, tool:task, use
+p, analyst, crm, tool:remember, use
+p, analyst, erp, tool:erp_resource_analyze, use
+p, analyst, erp, tool:activate_skill, use
+p, analyst, erp, tool:server_datetime, use
+p, analyst, erp, tool:task, use
+p, analyst, erp, tool:remember, use
+p, analyst, mall, tool:mall_operation_analyze, use
+p, analyst, mall, tool:activate_skill, use
+p, analyst, mall, tool:server_datetime, use
+p, analyst, mall, tool:task, use
+p, analyst, mall, tool:remember, use
+g, alice, admin
+g, bob, analyst
+g, carol, viewer
+g, dora, viewer

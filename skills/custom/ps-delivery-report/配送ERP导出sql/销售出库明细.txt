@@ -1,0 +1,48 @@
+Select (case when A.FK_TAG=1 then '1-现款' else '0-赊销' end) as 销售方式,
+a.ftype||'-'||lx.name  AS 单据类型,
+to_char(A.KDRQ,'yyyy-mm-dd') As 开单日期,a.creditterm as 回款期限,
+ (case when d.YSRKYXQBZ=1 and ceil(a.ph1_xq-sysdate)>=0 and ceil(a.ph1_xq-sysdate)<180  then '近效期6个月'   when d.YSRKYXQBZ=1 and ceil(a.ph1_xq-sysdate)<0  then '过期'   else '正常' end)  效期状态,
+To_Char(A.Billtime) As 开单时间,A.Lsh As 流水号,A.Dh As 单号,A.Tjbh As 客户编号,B.Zjm As 助记码,B.ShortForCustom As 客户名称,
+A.BM||'-'||h.fdeptname as 部门,c.km5 AS 销售员助记,A.XSR||'-'||C.XM AS 销售员,A.StockID 仓库编号,E.Name 仓库名称,A.HH As 货号,d.zddw 终端单位,
+D.PM_ZJM AS 品名助记,d.PM||(case when nvl(D.BM,'')<>'' then d.bm else '' end) AS 商品名及通用名,d.lxtjbh 商品线,d.GG As 规格,d.cd as 产地,
+d.scdw As 生产单位,d.PDW As 单位,A.ZZSL As 税率,(case when nvl(a.pfj,0)=0 then 0 else round(100*A.SJ/a.pfj,2) end) As 批价扣率,a.discountprice 折前价,
+A.SJ As 含税售价,A.SL As 数量,
+A.JSHJ As 价税合计,
+A.SE As 税额,A.JE As 无税金额,A.CBJ As  无税成本价,A.CBE As 无税成本额,A.ML As 无税毛利额,
+ROUND(( CASE WHEN A.JE=0 THEN 0 ELSE (A.ML/A.JE)*100 END),2) as 无税毛利率,
+A.BatchPrice  as 含税成本价,
+(case when a.fsfcj=1 and a.cbe<>0 then  round(a.cbe*(100+a.zzsl)/100,2) when a.fsfcj=1 and a.cbe=0 then 0 else a.sl*A.BatchPrice end)  as  含税成本额,
+a.jshj-(case when a.fsfcj=1 and a.cbe<>0 then  round(a.cbe*(100+a.zzsl)/100,2) when a.fsfcj=1 and a.cbe=0 then 0 else a.sl*A.BatchPrice end)   as  含税毛利额,
+ROUND((CASE WHEN a.jshj=0 THEN 0 ELSE ((a.jshj-(case when a.fsfcj=1 and a.cbe<>0 then  round(a.cbe*(100+a.zzsl)/100,2) when a.fsfcj=1 and a.cbe=0 then 0 else a.sl*A.BatchPrice end) )/A.jshj)*100 END),2)  as 含税毛利率,
+A.PH1 As 批号,(case when nvl(a.ph1_xq,to_date('19000101','YYYYMMDD'))=to_date('19000101','YYYYMMDD') then ' ' else to_char(a.ph1_xq,'YYYY-MM-DD') end) as 有效期至,
+(case when nvl(a.scrq ,to_date('19000101','YYYYMMDD'))=to_date('19000101','YYYYMMDD') then ' ' else to_char(a.scrq ,'YYYY-MM-DD') end) as 生产日期,A.PCDH AS 批次号,A.BatchPrice AS 含税批次进价,A.PFJ AS 批发价,
+A.CZRY As 操作人员,d.pzwh 批准文号,
+(CASE WHEN A.JSWB=0 THEN '0-未开' WHEN A.JSWB=1 THEN '1-部分' WHEN A.JSWB=2 THEN '2-完全' END) AS 发票状态,
+A.JSSL AS 开票数量,a.jsje as 开票无税金额,a.jsse as 开票税额,A.JSJS AS 开票价税,A.SL-A.JSSL AS 未开票数量,
+(CASE WHEN A.HKWB=0 THEN '0-未回' WHEN A.HKWB=1 THEN '1-部分' WHEN A.HKWB=2 THEN '2-完全' END) AS 回款状态,
+A.HKSL AS 已回数量,A.HKJS AS 已回价税,g.tjbh as 结算客户编号,g.mc as 结算客户名称,
+(case when A.FVCH=1 then '1-已做' else '0-未做' end) AS 凭证状态,A.FGROUP AS 凭证字,A.FVCHNUM AS 凭证号,a.owebillno as 欠据编号,A.FYEAR AS 年度,
+(case when nvl(a.balancebaseprice,0)<>0 then nvl(a.balancebaseprice,0) else  nvl(a.BatchPrice,0)  end) as 结算底价,
+(case when nvl(compensatebaseprice,0)<>0 then nvl(a.compensatebaseprice,0) else ( case when nvl(a.balancebaseprice,0)<>0 then nvl(a.balancebaseprice,0) else nvl(a.BatchPrice,0) end ) end) 贴点后底价,a.bidretailprice as 招标零售价,a.pricesource as 价格体系,A.BZ As 备注,
+bid.code 招标号,bid.name 招标名,bid.notes 招标备注,
+(case when a.fsfcj=1 then '是' else '否' end) as 差价单,case WHEN NVL(A.FType,0)=1 OR NVL(A.FType,0)=90 THEN A.fhztid ELSE '' END 物流波次号,(case when a.jzbz=1 then '已记账' else '未记账'  end) 记账标志,to_char(A.jzrq,'yyyy-mm-dd HH24:MI:SS')  记账时间,
+ys.name 运输方式,a.SENDADDRESS 送货地址,CASE A.wmsexecstatus WHEN 1 THEN '已分配'
+WHEN 2 THEN '进行中' WHEN 3 THEN '已拣选' WHEN 4 THEN '准备装车'
+WHEN 5 THEN '完成' WHEN  6 THEN '已发货' WHEN 7 THEN '已交货' WHEN 8 THEN '已取消' ELSE '' END 物流执行状态,CASE NVL(A.WMSIsExport,0) WHEN 1 THEN '是' ELSE '否' END 是否导出,
+(case when d.ISTWOCLASSMENTALDRUG=1 then '是' else '否' end) as 二类精神药品,(case when d.ISMINDDRUG=1 then '是' else '否' end) as 一类精神药品,(case when d.ISEGGPREPARATION=1 then '是' else '否' end) as 蛋白同化制剂,(case when d.ISTLHORMONE=1 then '是' else '否' end) as 含肽类激素,(case when d.ISANAESTHETIC=1 then '是' else '否' end) as 毒麻,to_char(A.WmsExportDate,'yyyy-mm-dd HH24:MI:SS') 导出日期,si.CONSIGNMENT 运单号,t0.Name 基药目录,A.JZRY 记账人,a.ph3 退回原因
+From vwfh A
+inner JOIN (select tjbh,ShortForCustom,zjm,dwlb,tj_tag from GL_CUSTOM) B ON A.TJBH=B.TJBH
+LEFT JOIN GL_RYK C ON A.XSR=C.DH inner JOIN YW_KCK D ON A.HH=D.HH Left Join DataItem t0 ON D.ESSENTIALDRUGLIST = t0.Code AND t0.DATAITEMTYPEGUID='319'
+LEFT JOIN GL_STOCK E ON A.STOCKID=E.ID
+left join (select code,name from dataitem where DATAITEMTYPEGUID='1') f on d.sx=f.Code
+left join (select code,name from dataitem where DATAITEMTYPEGUID='Z2012112402') lx on a.ftype=lx.Code
+LEFT JOIN gl_custom g on a.BranchCustomerGuid = g.tjbh LEFT JOIN  gl_dept h on a.bm=h.fdeptid
+LEFT JOIN  kclb i on d.lb=i.id
+LEFT JOIN (select code,name from dataitem where DATAITEMTYPEGUID='3') j on b.tj_tag=j.code
+LEFT JOIN (select code,name from dataitem where DATAITEMTYPEGUID='316') k on d.FZFLSX5=k.code
+LEFT JOIN (select code,name from dataitem where DATAITEMTYPEGUID='310') l on d.ABCFLSX=l.code
+Left Join (Select Code,Name From Dataitem Where Dataitemtypeguid='311') M On D.Ztflsx=M.Code
+left join BIDTYPE bid on a.bidguid=bid.guid
+left join (select code,name from dataitem where dataitemtypeguid='602') ys on a.transporttype=ys.code Left Join WMSShipInfo si ON A.LSH = si.DH
+Where  a.Kdrq between '[起始日期]' And '[结束日期]'   and A.SHBZ=1 and a.ftype<>'8' and a.ftype<>'9' and a.ftype<>'0'
+Order By a.kdrq,a.billtime,A.Lsh,A.Dh

@@ -1,0 +1,49 @@
+[project]
+name = "vangoagent"
+version = "0.0.1"
+description = "VangoAgent（凡果企业级智能体平台）— 企业级智能体开发、运行与治理平台"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "httpx>=0.27",
+  "pydantic>=2.7",
+  "pyyaml>=6.0",
+  "python-dotenv>=1.0",
+  "numpy>=2.0",          # dev 向量库
+  "casbin>=1.36",        # RBAC
+  "mcp>=1.0",            # 能力以 MCP server 接入
+  "psycopg2-binary>=2.9",# biaonew (PG) 数据访问
+  "rank-bm25>=0.2",      # 混合检索词法路
+  "jieba>=0.42",         # 中文分词
+  "pypdf>=5.0",          # PDF 附件抽取
+  "python-docx>=1.1",    # .docx 附件抽取
+  "cryptography>=42.0",  # Feishu/Lark encrypted webhook AES-CBC decrypt
+  "cronsim>=2.7",
+  "tzdata>=2026.2",
+  "openpyxl>=3.1.5",
+  "python-calamine>=0.7.0",
+  "xlrd>=2.0.2",
+  "pandas>=3.0.3",
+  "oracledb>=4.0.1",
+  "pymysql>=1.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6", "mypy>=1.10"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# harness 框架中立、与 app 分离；发布时把 vango_harness 提到 packages/ 即可
+packages = ["vango_harness", "app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+  "ragflow_live: live RAGFlow deployment readiness tests; requires RUN_RAGFLOW_LIVE=1 and configured SecretRef",
+]
+# CI 门禁（CodeArts pipeline 跑）：python -m pytest    （改循环/停止/重试/审计逻辑后必绿）

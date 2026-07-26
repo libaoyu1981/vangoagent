@@ -1,0 +1,31 @@
+# VangoAgent Community Source Edition example configuration.
+# This file is deliberately non-production. Configure model credentials only in
+# your local .env; never commit them.
+environment: development
+deployment:
+  purpose: development
+  role: development-test
+  group_id: community-local
+
+community:
+  available_profile_keys: [biao, crm, erp, mall]
+  enabled_profile_keys: [biao, crm, erp]
+  max_enabled_agent_profiles: 3
+  poll_seconds: 30
+
+# The following references are intentionally empty placeholders. Choose or
+# implement community-safe sample projects before enabling a concrete profile.
+default_model: ""
+default_embedding: ""
+default_project: ""
+tools_mode: inproc
+security:
+  rbac_model: rbac_model.conf
+  rbac_policy: rbac_policy.csv
+  audit_db: data/community-audit.db
+sessions:
+  db: data/community-sessions.db
+yudao:
+  base_url: http://127.0.0.1:48080
+biao:
+  pg_dsn: ""

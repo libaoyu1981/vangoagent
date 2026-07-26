@@ -1,0 +1,13 @@
+{
+  "name": "ps-agent",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "fetch": "node fetch_sources.js",
+    "fetch:dry": "node fetch_sources.js --dry-run"
+  },
+  "dependencies": {
+    "exceljs": "^4.4.0",
+    "oracledb": "^6.8.0"
+  }
+}

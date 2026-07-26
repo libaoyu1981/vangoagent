@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1" />
+    <meta name="renderer" content="webkit" />
+    <meta
+      name="description"
+      content="VangoAgent 企业级智能体开发、运行与治理平台"
+    />
+    <meta name="keywords" content="VangoAgent, Agent, MCP, Skill, Memory, Job" />
+    <meta name="author" content="VangoAgent" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1.0,minimum-scale=1.0,maximum-scale=1.0,user-scalable=0"
+    />
+    <!-- 由 vite 注入 VITE_APP_TITLE 变量，在 .env 文件内配置 -->
+    <title>%VITE_APP_TITLE%</title>
+    <link rel="icon" type="image/png" href="/favicon.png?v=vangoagent-20260719b" />
+    <link rel="shortcut icon" href="/favicon.ico?v=vangoagent-20260719b" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=vangoagent-20260719b" />
+    <link rel="manifest" href="/site.webmanifest?v=vangoagent-20260719b" />
+    <meta name="theme-color" content="#0b1220" />
+    <script>
+      (function () {
+        var benignResizeObserverMessages = {
+          'ResizeObserver loop completed with undelivered notifications.': true,
+          'ResizeObserver loop limit exceeded': true,
+        };
+        window.addEventListener(
+          'error',
+          function (event) {
+            var message = String((event && (event.message || (event.error && event.error.message))) || '');
+            if (!benignResizeObserverMessages[message]) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          },
+          true,
+        );
+      })();
+    </script>
+    <script>
+      if (window.location.pathname === '/' && !window.location.hash) {
+        window.location.replace('/#/workspace');
+      }
+    </script>
+    <script>
+      var HM_ID = '<%= VITE_APP_BAIDU_CODE %>';
+      if (HM_ID) {
+        var _hmt = _hmt || [];
+        (function () {
+          var hm = document.createElement('script');
+          hm.src = 'https://hm.baidu.com/hm.js?' + HM_ID;
+          var s = document.getElementsByTagName('script')[0];
+          s.parentNode.insertBefore(hm, s);
+        })();
+      }
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

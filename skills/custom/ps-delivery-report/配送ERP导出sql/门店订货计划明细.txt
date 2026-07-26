@@ -1,0 +1,50 @@
+--门店订货计划明细
+Select a.guid,a.dealedreason 处理结果,(Case when a.CLOSEGUID in('DAD0C192C2FD33B7E0530100007FA23F','5888803FEC694A98B909818F1C38490F','DAD0C318F96833BCE0530100007FE1FA') then '商品部计划驳回'
+When Nvl(A.dbsl,0)=0 and nvl(a.isclose,0)=0 and nvl(a.execok,0)=0  Then '未调拨'
+When Nvl(A.dbsl,0)=0 and nvl(a.isclose,0)=0 and nvl(a.execok,0)=2  Then '登缺货未调拨'  When Nvl(A.dbsl,0)=0 and nvl(a.isclose,0)=1 Then '未调拨已关闭'
+When  Nvl(A.dbsl,0)<>0 and nvl(a.dbsl,0)<nvl(a.dhsl,0) Then '部分调拨' Else '完全调拨' End) 执行状态,A.CLOSENOTES AS 关闭原因,
+A.Billdate 单据日期,a.REFERTIME 单据时间,A.Dhrq 调拨日期,A.Customguid 门店编号,Org.Name 门店名称,k.Lb 类别,a.Hh 货号,sl.sl 当前库存数,sl. locknumber 当前锁库数,sl.uneligibilityquantity 不可售数量,k.Pm_Zjm 助记码,k.Pm 商品通用名称,k.Bm 商品别名,k.tybz 停购标志,
+k.Scdw 生产单位,k.Gg 规格,k.Cd 产地,k.lxtjbh 新商品线,k.pDw 单位,/*A.Jj 进价,*/A.Lsj 零售价,A.Sl 要货数量,A.dhSl 准配数量,A.Dbsl 调拨数量,(CASE WHEN NVL(A.dhSl-A.Dbsl-SL.sl,0)<0 THEN 0 ELSE NVL(A.dhSl-A.Dbsl-SL.sl,0) END) 缺货数量,execok 执行完毕标志,
+B.Code||'-'||B.Name 操作人员,A.Isclose 关闭标志,A.Notes 备注,A.Billno 流水号,A.Dh 单号,A.Senderorganization 所属机构,
+a.isAuditing 门店审核标志,a.isApplyAuditing 门店提交标志,a.isRefer 审核提交标志,opt.name as 审核人,a.Referdate as 审核日期,a.isSubDirect 直调品种标志,
+A.Departmentcode||'-'|| d.fdeptname 部门,A.Employeecode||'-'||c.xm 业务员,
+ff3.name as 区域,case when nvl(a.sfsc,0)=1 then '自动生成' else '手动添加' end 生成方式,a.ysl 原计划数量,mdsl.sl 门店库存  ,ff3.jq 军团,ff3.zq 战区
+From DEALGOODSPLAN  A
+Left Join Operators B On A.Operatorguid=B.Guid
+left join (select guid,code,name from Operators) opt on a.ReferGuid=opt.guid
+Left Join Gl_Ryk C On A.Employeecode=C.Dh
+left join yw_kck k on a.hh=k.hh
+left join (select code,name from dataitem where dataitemtypeguid='990188') z on k.lxtjbh=z.code
+left join (select sum（sl) sl,hh,sum(locknumber) locknumber,sum(uneligibilityquantity)  uneligibilityquantity  from phk group by hh ) sl on a.hh=sl.hh
+left join (select subbh,sum（sl) sl,hh from subphk group by subbh,hh ) mdsl on a.hh=mdsl.hh and A.Customguid = mdsl.subbh
+Left Join Gl_Dept D On A.Departmentcode=D.Fdeptid
+LEFT JOIN Organization Org ON A.Customguid = Org.Code
+left join
+(select ff1.tjbh ,ff2.name,ff1.jq,ff1.zq from GL_CUSTOM ff1 left join  （select code,name from dataitem where DATAITEMTYPEGUID='3'） ff2 on ff1.tj_tag=ff2.code) ff3  on ff3.tjbh=a.customguid
+
+Where a.billdate between '[起始日期]' and '[结束日期]'
+and a.customguid like (case when '[门店编号]' is null then '%' else '[门店编号]' end)
+union all
+Select a.guid,a.dealedreason 处理结果,(Case When Nvl(A.dbsl,0)=0 and nvl(a.isclose,0)=0 and nvl(a.execok,0)=0  Then '未调拨'
+When Nvl(A.dbsl,0)=0 and nvl(a.isclose,0)=0 and nvl(a.execok,0)=2  Then '登缺货未调拨'  When Nvl(A.dbsl,0)=0 and nvl(a.isclose,0)=1 Then '未调拨已关闭'
+When  Nvl(A.dbsl,0)<>0 and nvl(a.dbsl,0)<nvl(a.dhsl,0) Then '部分调拨' Else '完全调拨' End) 执行状态,'' AS 关闭原因,
+A.Billdate 单据日期,a.REFERTIME 单据时间,A.Dhrq 调拨日期,A.Customguid 门店编号,Org.Name 门店名称,k.Lb 类别,a.Hh 货号,sl.sl 当前库存数,sl. locknumber 当前锁库数,sl.uneligibilityquantity 不可售数量,k.Pm_Zjm 助记码,k.Pm 商品名,k.Bm 通用名,k.tybz 停购标志,
+k.lxtjbh 新商品线,k.Scdw 生产单位,k.Gg 规格,k.Cd 产地,k.pDw 单位,/*A.Jj 进价,*/A.Lsj 零售价,A.Sl 要货数量,A.dhSl 准配数量,A.Dbsl 调拨数量,(CASE WHEN NVL(A.dhSl-A.Dbsl-SL.sl,0)<0 THEN 0 ELSE NVL(A.dhSl-A.Dbsl-SL.sl,0) END) 缺货数量,execok 执行完毕标志,
+B.Code||'-'||B.Name 操作人员,A.Isclose 关闭标志,A.Notes 备注,A.Billno 流水号,A.Dh 单号,A.Senderorganization 所属机构,
+a.isAuditing 门店审核标志, 0 as 门店提交标志,a.isRefer 审核提交标志,opt.name as 审核人,a.Referdate as 审核日期,0 as 直调品种标志,
+A.Departmentcode||'-'|| d.fdeptname 部门,A.Employeecode||'-'||c.xm 业务员,
+ff3.name as 区域,' ' 生成方式,0 原计划数量   ,mdsl.sl 门店库存  ,ff3.jq 战区,ff3.zq 军团
+From DEALGOODSPLANtemp  A
+Left Join Operators B On A.Operatorguid=B.Guid
+left join (select guid,code,name from Operators) opt on a.ReferGuid=opt.guid
+Left Join Gl_Ryk C On A.Employeecode=C.Dh
+left join yw_kck k on a.hh=k.hh
+left join (select code,name from dataitem where dataitemtypeguid='990188') z on k.lxtjbh=z.code
+left join (select sum（sl) sl,hh,sum(locknumber) locknumber,sum(uneligibilityquantity)  uneligibilityquantity   from phk group by hh ) sl on a.hh=sl.hh
+left join (select subbh,sum（sl) sl,hh from subphk group by subbh,hh ) mdsl on a.hh=mdsl.hh and A.Customguid = mdsl.subbh
+Left Join Gl_Dept D On A.Departmentcode=D.Fdeptid
+LEFT JOIN Organization Org ON A.Customguid = Org.Code
+left join
+(select ff1.tjbh ,ff2.name,ff1.jq,ff1.zq from GL_CUSTOM ff1 left join  （select code,name from dataitem where DATAITEMTYPEGUID='3'） ff2 on ff1.tj_tag=ff2.code) ff3  on ff3.tjbh=a.customguid
+Where a.billdate between '[起始日期]' and '[结束日期]'
+order by 单据日期,单号,门店名称
