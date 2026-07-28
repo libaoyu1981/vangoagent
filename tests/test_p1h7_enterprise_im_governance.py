@@ -5,7 +5,6 @@ import base64
 import hashlib
 import json
 import time
-from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from fastapi.testclient import TestClient

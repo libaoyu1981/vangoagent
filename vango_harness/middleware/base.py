@@ -1,7 +1,11 @@
 """中间件契约 + Pipeline 执行器 —— 自建薄循环的心脏。
 
-hook 点：before_agent / before_model / wrap_model_call / wrap_tool_call / after_model / after_agent
+hook 点：before_agent / before_model / finalize_before_model /
+before_tool_call / wrap_model_call / wrap_tool_call / after_model /
+finalize_after_model / after_agent
 - before_* / after_*  顺序串行（任一返回 Command(goto_end) 即中断）
+- finalize_*          按反向洋葱顺序终检，阻止后置 hook 绕过外层完整性门
+- before_tool_call       是任何工具事件/审批/治理副作用之前的预检
 - wrap_*              组成洋葱（列表靠前 = 最外层）
 
 中间件清单逐条移植 DeerFlow 分类法，但全是我们自己的框架中立实现，零 LangChain 债。
@@ -20,10 +24,19 @@ from ..models.base import ChatChunk, ChatResponse, ModelRequest
 class Middleware:
     """默认全透传，具体中间件按需覆写。"""
 
+    after_agent_on_error = False
+
     async def before_agent(self, ctx: RunContext, messages: list[Message]) -> Command | None:
         return None
 
     async def before_model(self, ctx: RunContext, req: ModelRequest) -> Command | None:
+        return None
+
+    async def finalize_before_model(self, ctx: RunContext, req: ModelRequest) -> None:
+        return None
+
+    async def before_tool_call(self, ctx: RunContext, call: ToolCall) -> ToolResult | None:
+        """Run a side-effect-free gate before a tool call is recorded or emitted."""
         return None
 
     async def wrap_model_call(
@@ -45,6 +58,9 @@ class Middleware:
     async def after_model(self, ctx: RunContext, resp: ChatResponse) -> Command | None:
         return None
 
+    async def finalize_after_model(self, ctx: RunContext, resp: ChatResponse) -> None:
+        return None
+
     async def after_agent(self, ctx: RunContext, messages: list[Message]) -> None:
         return None
 
@@ -61,22 +77,55 @@ class Pipeline:
         return None
 
     async def before_model(self, ctx, req) -> Command | None:
+        command = None
         for mw in self.mws:
             cmd = await mw.before_model(ctx, req)
             if cmd:
-                return cmd
+                command = cmd
+                break
+        for mw in reversed(self.mws):
+            await mw.finalize_before_model(ctx, req)
+        return command
+
+    async def before_tool_call(self, ctx, call) -> ToolResult | None:
+        for mw in self.mws:
+            result = await mw.before_tool_call(ctx, call)
+            if result is not None:
+                return result
         return None
 
     async def after_model(self, ctx, resp) -> Command | None:
+        command = None
         for mw in self.mws:
             cmd = await mw.after_model(ctx, resp)
             if cmd:
-                return cmd
-        return None
+                command = cmd
+                break
+        for mw in reversed(self.mws):
+            await mw.finalize_after_model(ctx, resp)
+        return command
 
     async def after_agent(self, ctx, messages) -> None:
-        for mw in self.mws:
-            await mw.after_agent(ctx, messages)
+        first_error: Exception | None = None
+        failed_index: int | None = None
+        for index, mw in enumerate(self.mws):
+            try:
+                await mw.after_agent(ctx, messages)
+            except Exception as exc:
+                first_error = exc
+                failed_index = index
+                break
+        if failed_index is not None:
+            for mw in self.mws[failed_index + 1:]:
+                if not getattr(mw, "after_agent_on_error", False):
+                    continue
+                try:
+                    await mw.after_agent(ctx, messages)
+                except Exception:
+                    # Preserve the original runtime/security failure.
+                    continue
+        if first_error is not None:
+            raise first_error
 
     async def run_model(self, ctx, req, base_call: Callable[[], Awaitable[ChatResponse]]) -> ChatResponse:
         """非流式洋葱（P1 工具路径用）。"""

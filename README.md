@@ -50,7 +50,7 @@ fail-closed（拒绝启动或拒绝操作），不会通过导入 `.lic` 原地�
 | --- | --- |
 | Agent Runtime | 流式对话、工具调用、停止与重试纪律、上下文压缩、子 Agent 执行 |
 | Skills 与 MCP | Skill 发现、激活和脚本执行，MCP 服务注册与能力接入 |
-| 业务 Agent | 标讯、CRM、ERP、电商运营四个官方示例 Profile |
+| 业务 Agent | CRM、ERP、电商运营三个官方示例 Profile |
 | RAG 与记忆 | 文档抽取、混合检索、引用链路、会话记忆和安全注入 |
 | 运行治理 | RBAC、预算、审批、沙箱、工具治理、审计与敏感信息脱敏 |
 | 自动化与集成 | 计划任务、Webhook、IM 适配和业务系统工具扩展 |
@@ -62,7 +62,7 @@ fail-closed（拒绝启动或拒绝操作），不会通过导入 `.lic` 原地�
 | 项目 | 社区源码版 | 企业版 |
 | --- | --- | --- |
 | 使用场景 | 学习、开发、测试、非生产 Demo、PoC | 命名最终客户和命名项目的生产使用 |
-| 官方 Agent Profile | `biao`、`crm`、`erp`、`mall`，最多同时启用 3 个 | 按企业项目授权，不限制 Agent 数量 |
+| 官方 Agent Profile | `crm`、`erp`、`mall`，最多同时启用 3 个 | 按企业项目授权，不限制 Agent 数量 |
 | 工作空间 | 最多 1 个 | 按企业项目授权，不限制工作空间和最终用户 |
 | Skills / MCP | 非生产场景可用，无数量技术配额 | 可用于授权项目的生产运行 |
 | 生产能力 | 不提供；生产角色 fail-closed | 由受控企业制品和企业项目授权提供 |
@@ -75,18 +75,20 @@ fail-closed（拒绝启动或拒绝操作），不会通过导入 `.lic` 原地�
 
 ## 官方示例 Agent
 
-官方社区 Profile 目录固定为以下四个，默认启用 `biao`、`crm`、`erp`，可在
-[`config.yaml`](config.yaml) 中改选，但同时最多启用三个。
+官方社区 Profile 目录固定为以下三个，默认全部启用，不支持启用第四个 Agent。
 
 | Profile | 名称 | 示例用途 | 配套 Skill |
 | --- | --- | --- | --- |
-| `biao` | 标讯助手 | 招投标公告检索、统计、预算口径和市场简报 | `biao-assistant` |
 | `crm` | 客户营销 | 线索转化、客户分层、商机合同、回款和销售跟进 | `crm-marketing-assistant` |
 | `erp` | 企业资源计划 | 采购、销售、库存、供应商、客户和存货价值分析 | `erp-resource-assistant` |
 | `mall` | 电商运营 | GMV、商品库存、会员增长、售后退款和流量转化 | `mall-operation-assistant` |
 
 仓库中可能保留其他通用代码、Skill 源码和测试材料，但社区运行时只会公开并允许启用上述
-四个官方 Profile。
+三个官方 Profile。
+
+旧版社区候选中若曾包含 `biao` 历史配置或运行状态，升级到 Catalog v2 前必须先备份
+状态库，再运行 Workspace state migration 的 `--check` 和受控 `--apply`。旧 `biao`
+历史记录会进入 quarantine 或只读导出路径，不会被静默删除，也不会自动映射为 CRM。
 
 ## 快速开始
 
@@ -121,7 +123,6 @@ Python Agent API 的本地评估起点，默认只绑定 `127.0.0.1:18000`。它
 - 一个兼容 OpenAI Chat Completions 协议的对话模型；
 - 一个兼容 `/embeddings` 的向量模型；
 - 所选示例 Agent 需要的本地测试数据或外部依赖；
-- 若启用 `biao`，还需要测试用 PostgreSQL DSN 和本地预算数据库；
 - 仅使用您有权处理的非生产测试数据。
 
 复制环境变量模板：
@@ -156,10 +157,6 @@ embeddings:
     base_url: https://open.bigmodel.cn/api/paas/v4
     model: replace-with-embedding-model-id
     api_key: ${GLM_API_KEY}
-
-biao:
-  pg_dsn: ${BIAO_PG_DSN}
-  budget_db: data/community-budget.db
 ```
 
 启动 Agent API：

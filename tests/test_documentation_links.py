@@ -20,6 +20,13 @@ def test_all_tracked_markdown_local_targets_exist() -> None:
     assert check_files(discover_tracked_markdown(include_upstream=True)) == []
 
 
+def test_generated_community_readme_template_is_not_checked_as_repo_markdown() -> None:
+    template = ROOT / "tools" / "community_release" / "templates" / "README.md"
+
+    assert template.is_file()
+    assert template not in discover_tracked_markdown(include_upstream=True)
+
+
 def test_new_governance_documents_have_no_broken_local_targets() -> None:
     assert all(path.is_file() for path in NEW_GOVERNANCE_DOCS)
     assert check_files(list(NEW_GOVERNANCE_DOCS)) == []

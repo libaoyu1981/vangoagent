@@ -201,8 +201,8 @@ def _audit_docs(checks: list[Check]) -> None:
     _check(
         checks,
         "P08-P00-ACTION-BASELINE",
-        "HTTP routes | 140" in p00 and "独立 machine-code actions | 150" in p00,
-        "P00 action inventory records 140 routes and 150 expanded actions",
+        "HTTP routes | 141" in p00 and "独立 machine-code actions | 151" in p00,
+        "P00 action inventory records 141 routes and 151 expanded actions",
     )
     threat = _read(P00_THREAT_DOC)
     if "TBD" in threat or "待签署" in threat:
@@ -267,7 +267,7 @@ def audit_repo() -> dict[str, object]:
     _check(
         checks,
         "P08-SURFACE-COUNT-REVIEWED",
-        document["route_count"] == 140 and document["action_count"] == 150,
+        document["route_count"] == 141 and document["action_count"] == 151,
         "P08 preserves reviewed route/action counts",
         f"routes={document['route_count']} actions={document['action_count']} sha={digest}",
     )

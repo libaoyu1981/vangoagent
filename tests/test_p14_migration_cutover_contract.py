@@ -14,7 +14,6 @@ from app.persistence.approval_dual_write import (
 from app.persistence.control_object_migration import (
     ControlObjectSnapshot,
     MigrationCheckpoint,
-    MigrationDisposition,
     MigrationError,
     MigrationFamily,
     MigrationMode,

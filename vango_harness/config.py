@@ -13,7 +13,7 @@ def _substitute(value):
     return resolve_config_value(value, SecretResolver())
 
 
-# 内核仅校验框架级必需项；项目/部署相关键（如 biao.pg_dsn、yudao.*、sessions.db）由 app 通过
+# 内核仅校验框架级必需项；项目/部署相关键（如业务 DSN、yudao.*、sessions.db）由 app 通过
 # load_config(required=[...]) 自行声明 —— 保持 loader 项目中立，不把某个业务键焊进内核。
 _REQUIRED = ["default_model", "default_embedding"]
 

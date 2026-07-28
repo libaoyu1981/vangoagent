@@ -5,6 +5,11 @@ import hashlib
 import logging
 
 from app.memory.security import extract_memory_candidates, sanitize_memory_for_injection
+from app.workspaces.state_scope import (
+    WORKSPACE_BINDING_REQUIRED,
+    WorkspaceStateError,
+    workspace_state_error,
+)
 from vango_harness.context import RunContext
 from vango_harness.messages import Message, Role
 from vango_harness.middleware.base import Middleware
@@ -34,6 +39,14 @@ class MemoryMiddleware(Middleware):
         self.min_score = float(retrieval.get("min_score") or 0.0)
         self.auto_candidate_enabled = bool(self.policy.get("auto_candidate_enabled", True))
 
+    def _authority_kwargs(self, ctx: RunContext) -> dict:
+        authority = ctx.state.get("workspace_state_authority")
+        if authority is None:
+            if bool(getattr(self.repo, "require_workspace_binding", False)):
+                raise workspace_state_error(WORKSPACE_BINDING_REQUIRED)
+            return {}
+        return {"authority": authority}
+
     async def before_agent(self, ctx: RunContext, messages: list[Message]):
         query = (ctx.state.get("current_message") or "").strip()
         if len(query) < self.min_query_chars:
@@ -41,13 +54,15 @@ class MemoryMiddleware(Middleware):
         uid, proj, tenant_id = ctx.identity.user_id, ctx.project, ctx.tenant_id
         profile_key = ctx.state.get("agent_profile") or ctx.state.get("profile_key")
         try:
-            expired = await self._expire_due(ctx, tenant_id)
+            authority_kwargs = self._authority_kwargs(ctx)
+            expired = await self._expire_due(ctx, tenant_id, **authority_kwargs)
             count = await asyncio.to_thread(
                 self.repo.count,
                 uid,
                 proj,
                 tenant_id=tenant_id,
                 profile_key=profile_key,
+                **authority_kwargs,
             )
             if count == 0:
                 await self._trace(ctx, query, [], "skipped_no_active_memory", profile_key)
@@ -63,6 +78,7 @@ class MemoryMiddleware(Middleware):
                 query_text=query,
                 profile_key=profile_key,
                 min_score=self.min_score,
+                **authority_kwargs,
             )
             if not hits:
                 await self._trace(ctx, query, [], "skipped_no_retrieval_hit", profile_key)
@@ -94,8 +110,10 @@ class MemoryMiddleware(Middleware):
                 }
                 for item in hits
             ]
-            await self._mark_recalled(tenant_id, uid, proj, hits)
+            await self._mark_recalled(tenant_id, uid, proj, hits, **authority_kwargs)
             await self._trace(ctx, query, hits, "injected", profile_key, truncated=truncated, expired_count=len(expired))
+        except WorkspaceStateError:
+            raise
         except Exception as e:
             logger.warning(
                 "memory recall skipped: %s: %s",
@@ -115,6 +133,7 @@ class MemoryMiddleware(Middleware):
         uid, proj, tenant_id = ctx.identity.user_id, ctx.project, ctx.tenant_id
         profile_key = ctx.state.get("agent_profile") or ctx.state.get("profile_key")
         try:
+            authority_kwargs = self._authority_kwargs(ctx)
             candidates = extract_memory_candidates(
                 user_text=user_text,
                 assistant_text=assistant_text,
@@ -129,7 +148,13 @@ class MemoryMiddleware(Middleware):
             )
             proposed_ids: list[int] = []
             for candidate in candidates:
-                if await self._candidate_exists(tenant_id, proj, uid, candidate.name):
+                if await self._candidate_exists(
+                    tenant_id,
+                    proj,
+                    uid,
+                    candidate.name,
+                    **authority_kwargs,
+                ):
                     continue
                 emb = (await self.embedding.embed([candidate.content]))[0]
                 mem_id = await asyncio.to_thread(
@@ -151,6 +176,7 @@ class MemoryMiddleware(Middleware):
                     embedding_version=self.policy.get("embedding_version") or "legacy",
                     dedupe_key=candidate.dedupe_key,
                     threat_scan=candidate.threat_scan,
+                    **authority_kwargs,
                 )
                 proposed_ids.append(int(mem_id))
             if proposed_ids:
@@ -166,6 +192,8 @@ class MemoryMiddleware(Middleware):
                         "content_included": False,
                     },
                 )
+        except WorkspaceStateError:
+            raise
         except Exception as e:
             logger.warning(
                 "memory candidate extraction skipped: %s: %s",
@@ -213,11 +241,19 @@ class MemoryMiddleware(Middleware):
             },
         )
 
-    async def _expire_due(self, ctx: RunContext, tenant_id: str) -> list[dict]:
+    async def _expire_due(self, ctx: RunContext, tenant_id: str, **authority_kwargs) -> list[dict]:
         if not hasattr(self.repo, "expire_due_rows"):
-            await asyncio.to_thread(self.repo.expire_due, tenant_id=tenant_id)
+            await asyncio.to_thread(
+                self.repo.expire_due,
+                tenant_id=tenant_id,
+                **authority_kwargs,
+            )
             return []
-        expired = await asyncio.to_thread(self.repo.expire_due_rows, tenant_id=tenant_id)
+        expired = await asyncio.to_thread(
+            self.repo.expire_due_rows,
+            tenant_id=tenant_id,
+            **authority_kwargs,
+        )
         for item in expired:
             await record_run_event(
                 ctx,
@@ -257,7 +293,14 @@ class MemoryMiddleware(Middleware):
             used += len(line) + 1
         return lines, scans, truncated
 
-    async def _mark_recalled(self, tenant_id: str, user_id: str, project: str, hits: list[dict]) -> None:
+    async def _mark_recalled(
+        self,
+        tenant_id: str,
+        user_id: str,
+        project: str,
+        hits: list[dict],
+        **authority_kwargs,
+    ) -> None:
         if not hasattr(self.repo, "mark_recalled"):
             return
         scores = {
@@ -265,9 +308,23 @@ class MemoryMiddleware(Middleware):
             for item in hits
             if item.get("id") is not None
         }
-        await asyncio.to_thread(self.repo.mark_recalled, tenant_id, user_id, project, scores)
+        await asyncio.to_thread(
+            self.repo.mark_recalled,
+            tenant_id,
+            user_id,
+            project,
+            scores,
+            **authority_kwargs,
+        )
 
-    async def _candidate_exists(self, tenant_id: str, project: str, user_id: str, name: str) -> bool:
+    async def _candidate_exists(
+        self,
+        tenant_id: str,
+        project: str,
+        user_id: str,
+        name: str,
+        **authority_kwargs,
+    ) -> bool:
         if not hasattr(self.repo, "admin_search"):
             return False
         rows = await asyncio.to_thread(
@@ -278,6 +335,7 @@ class MemoryMiddleware(Middleware):
             query=name,
             statuses=None,
             limit=20,
+            **authority_kwargs,
         )
         return any(str(row.get("name") or "") == name and row.get("status") in {"approved", "pending_review"} for row in rows)
 

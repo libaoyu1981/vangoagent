@@ -19,7 +19,6 @@ from .provider import (
     RagProviderRegistry,
     RagRetrieveRequest,
     RagRetrieveResult,
-    mapping_from_config,
 )
 
 

@@ -12,7 +12,7 @@ from app.gateway.trace_query import (
     PRODUCTION_TRACE_QUERY_SWITCH_ALLOWED,
     TraceQueryService,
 )
-from app.observability.telemetry_schema import ExecutionContextType, SpanKind
+from app.observability.telemetry_schema import SpanKind
 from app.observability.trace_query import (
     DATASET_WRITE_ALLOWED,
     PLAYGROUND_EXTERNAL_SEND_ALLOWED,

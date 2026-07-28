@@ -33,12 +33,11 @@ DYNAMIC_ACTION_FAMILIES = {
 
 # Updated only through a reviewed P00 inventory refresh. Values are filled after the
 # first source extraction rather than derived at import time.
-BASELINE_ROUTE_COUNT = 140
-BASELINE_ACTION_COUNT = 150
-# Reviewed during the documentation-governance refresh (2026-07-19).
-# Route/action/writable counts remain 140/150/75. The only new execution
-# surface is the read-only Markdown link-check CLI; no HTTP action was added.
-BASELINE_SURFACE_SHA256 = "a0c420bdc5a562c14ec14de01e2ba7f25c002634aaf343c4411ed028b566c886"
+BASELINE_ROUTE_COUNT = 141
+BASELINE_ACTION_COUNT = 151
+# Reviewed during the 04C8 community-foundation regression (2026-07-28).
+# The new HTTP action is read-only `/v1/license/status`; writable count stays 75.
+BASELINE_SURFACE_SHA256 = "fc02f24dfd84511e3fdedbcf331c8b3d78ca2517f5e8aa9bf29ad032e2bf5112"
 
 
 @dataclass(frozen=True)

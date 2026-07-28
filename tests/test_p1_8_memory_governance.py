@@ -12,7 +12,13 @@ from app.persistence.memory_repo import MemoryRepository
 from app.persistence.run_event_repo import RunEventRepository
 from app.persistence.session_repo import SessionRepository
 from app.persistence.sqlite_repo import SqliteRepository
-from vango_harness.context import Identity, RunContext, TenantContext
+from app.workspaces.state_scope import _trusted_workspace_state_authority
+from vango_harness.context import (
+    Identity,
+    RunContext,
+    TenantContext,
+    _trusted_workspace_run_binding,
+)
 from vango_harness.run_events import SINK_STATE_KEY
 
 
@@ -54,6 +60,76 @@ def _patch_identity(monkeypatch, ident):
         return ident
 
     monkeypatch.setattr(main, "_identity", _fake)
+
+
+def _authority():
+    binding = _trusted_workspace_run_binding(
+        installation_scope_id="install-01",
+        tenant_id="tenant-a",
+        workspace_id="workspace-a",
+        project_id="biao",
+        profile_key="biao",
+        agent_instance_id="agent-biao",
+    )
+    return _trusted_workspace_state_authority(
+        binding=binding,
+        workspace_version=7,
+        agent_instance_version=11,
+        agent_enabled=True,
+    )
+
+
+class _StrictMemoryProbe:
+    require_workspace_binding = True
+
+    def __init__(self) -> None:
+        self.authorities: list[object] = []
+
+    def _record(self, authority: object | None) -> None:
+        assert authority is not None
+        self.authorities.append(authority)
+
+    def expire_due_rows(self, *, tenant_id: str, authority=None):
+        del tenant_id
+        self._record(authority)
+        return []
+
+    def count(self, *_args, authority=None, **_kwargs):
+        self._record(authority)
+        return 1
+
+    def search(self, *_args, authority=None, **_kwargs):
+        self._record(authority)
+        return [
+            {
+                "id": 1,
+                "type": "user",
+                "name": "alpha",
+                "content": "alpha memory",
+                "score": 1.0,
+                "status": "approved",
+                "sensitivity": "internal",
+                "profile_key": "biao",
+                "threat_scan": {},
+            }
+        ]
+
+    def mark_recalled(self, *_args, authority=None, **_kwargs):
+        self._record(authority)
+        return 1
+
+
+def test_memory_middleware_passes_authority_in_strict_mode(tmp_path):
+    authority = _authority()
+    repo = _StrictMemoryProbe()
+    ctx = _ctx(tmp_path, profile_key="biao")
+    object.__setattr__(ctx, "workspace_binding", authority.binding)
+    ctx.state["workspace_state_authority"] = authority
+
+    asyncio.run(MemoryMiddleware(repo, _FakeEmb()).before_agent(ctx, []))
+
+    assert repo.authorities
+    assert all(item is authority for item in repo.authorities)
 
 
 def test_pending_memory_is_not_injected_until_approved_and_trace_is_sanitized(tmp_path):

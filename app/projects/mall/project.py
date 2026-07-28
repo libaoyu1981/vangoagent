@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from app.edition.build import PRODUCT_EDITION
 from app.projects.yudao_biz.db import YudaoMysqlDB
 from app.projects.yudao_biz.tools import MallOperationAnalyzeTool
 
@@ -33,5 +34,9 @@ class MallProject:
         self.default_skill = cfg.get("mall", {}).get("default_skill", "mall-operation-assistant")
 
     def build_tools(self) -> list:
-        return [MallOperationAnalyzeTool(YudaoMysqlDB(self._cfg))]
-
+        return [
+            MallOperationAnalyzeTool(
+                YudaoMysqlDB(self._cfg),
+                require_workspace_binding=PRODUCT_EDITION != "enterprise",
+            )
+        ]

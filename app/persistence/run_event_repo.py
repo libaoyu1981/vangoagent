@@ -5,11 +5,25 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from vango_harness.context import RunContext
+from app.workspaces.state_scope import (
+    RUN_EVENT_HASH_VERSION_V2,
+    WORKSPACE_BINDING_MISMATCH,
+    WORKSPACE_BINDING_REQUIRED,
+    WORKSPACE_BINDING_UNTRUSTED,
+    WORKSPACE_STATE_INTEGRITY_ERROR,
+    WORKSPACE_STATE_SCHEMA_NOT_EXPANDED,
+    WorkspaceStateError,
+    canonical_run_event_v2,
+    hash_run_event_v2,
+    validate_workspace_state_binding_mode,
+    workspace_state_build_edition,
+    workspace_state_error,
+)
+from vango_harness.context import RunContext, WorkspaceBindingError
 
 DDL = """
 create table if not exists run_events(
@@ -47,13 +61,176 @@ _MIGRATIONS = [
     ),
 ]
 
+_RUN_EVENT_V4_COLUMNS = {
+    "installation_scope_id": "text",
+    "workspace_id": "text",
+    "profile_key": "text",
+    "agent_instance_id": "text",
+    "workspace_version": "integer",
+    "agent_instance_version": "integer",
+    "hash_version": "text",
+    "hash_body": "text",
+}
+_RUN_EVENT_V2_FIELDS = tuple(_RUN_EVENT_V4_COLUMNS)
+_RUN_EVENT_V1_NULL_PREDICATE = (
+    "installation_scope_id is null and workspace_id is null and profile_key is null and "
+    "agent_instance_id is null and workspace_version is null and "
+    "agent_instance_version is null and hash_version is null and hash_body is null"
+)
+_RUN_EVENT_V1_COLUMNS = (
+    "event_id",
+    "tenant_id",
+    "run_id",
+    "seq",
+    "trace_id",
+    "request_id",
+    "thread_id",
+    "user_id",
+    "project",
+    "agent_profile",
+    "event_type",
+    "payload_json",
+    "created_at",
+    "hash",
+)
+_RUN_EVENT_V2_COLUMNS = (
+    *_RUN_EVENT_V1_COLUMNS,
+    "installation_scope_id",
+    "workspace_id",
+    "profile_key",
+    "agent_instance_id",
+    "workspace_version",
+    "agent_instance_version",
+    "hash_version",
+    "hash_body",
+)
+_RUN_EVENT_WORKSPACE_VERSION = 1
+_RUN_EVENT_AGENT_INSTANCE_VERSION = 1
+_RUN_EVENT_TRIGGER_NAMES = (
+    "trg_run_events_ws_shape_v2_insert",
+    "trg_run_events_ws_shape_v2_update",
+)
+_RUN_EVENT_INDEX_NAMES = (
+    "idx_run_events_ws_run",
+    "idx_run_events_ws_thread",
+    "idx_run_events_ws_descriptor",
+)
+
+
+def _run_event_columns(c: sqlite3.Connection) -> set[str]:
+    return {str(row[1]) for row in c.execute("pragma table_info(run_events)")}
+
+
+def _run_event_catalog_sql(c: sqlite3.Connection, name: str) -> str | None:
+    row = c.execute("select sql from sqlite_master where name=?", (name,)).fetchone()
+    return str(row[0]) if row and row[0] is not None else None
+
+
+def _run_event_shape_expression(prefix: str) -> str:
+    all_null = " and ".join(f"{prefix}.{field} is null" for field in _RUN_EVENT_V2_FIELDS)
+    all_present = " and ".join(f"{prefix}.{field} is not null" for field in _RUN_EVENT_V2_FIELDS)
+    versions = (
+        f"typeof({prefix}.workspace_version)='integer' and "
+        f"{prefix}.workspace_version between 1 and 9223372036854775807 and "
+        f"typeof({prefix}.agent_instance_version)='integer' and "
+        f"{prefix}.agent_instance_version between 1 and 9223372036854775807"
+    )
+    profile_matches = (
+        f"({prefix}.agent_profile is null or {prefix}.agent_profile='' or "
+        f"{prefix}.agent_profile={prefix}.profile_key)"
+    )
+    v2_body = (
+        f"{prefix}.hash_version='{RUN_EVENT_HASH_VERSION_V2}' and "
+        f"{prefix}.project is not null and {prefix}.project<>'' and "
+        f"{prefix}.profile_key is not null and {prefix}.profile_key<>'' and "
+        f"{profile_matches}"
+    )
+    return f"(({all_null}) or (({all_present}) and {versions} and {v2_body}))"
+
+
+def _run_event_v4_statements(c: sqlite3.Connection) -> list[str]:
+    columns = _run_event_columns(c)
+    statements = [
+        f"alter table run_events add column {name} {ddl}"
+        for name, ddl in _RUN_EVENT_V4_COLUMNS.items()
+        if name not in columns
+    ]
+    statements.extend(
+        [
+            "create index if not exists idx_run_events_ws_run on run_events("
+            "installation_scope_id,tenant_id,workspace_id,run_id,seq)",
+            "create index if not exists idx_run_events_ws_thread on run_events("
+            "installation_scope_id,tenant_id,workspace_id,thread_id,seq)",
+            "create index if not exists idx_run_events_ws_descriptor on run_events("
+            "installation_scope_id,tenant_id,workspace_id,run_id,project,user_id,profile_key)",
+            "create trigger if not exists trg_run_events_ws_shape_v2_insert "
+            "before insert on run_events begin "
+            f"select raise(abort,'{WORKSPACE_STATE_INTEGRITY_ERROR}') "
+            f"where not {_run_event_shape_expression('new')}; end",
+            "create trigger if not exists trg_run_events_ws_shape_v2_update "
+            "before update on run_events begin "
+            f"select raise(abort,'{WORKSPACE_STATE_INTEGRITY_ERROR}') "
+            f"where not {_run_event_shape_expression('new')}; "
+            f"select raise(abort,'{WORKSPACE_STATE_INTEGRITY_ERROR}') "
+            "where old.event_id is not new.event_id; end",
+        ]
+    )
+    return statements
+
+
+def _expand_run_event_v4(c: sqlite3.Connection) -> None:
+    for statement in _run_event_v4_statements(c):
+        c.execute(statement)
+    _validate_run_event_v4_catalog(c)
+
+
+_MIGRATIONS.append(_expand_run_event_v4)
+
 
 def _json_dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
+def _canonical_payload(value: Any) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+        allow_nan=False,
+    )
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _now_utc() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _raise_schema_not_expanded() -> None:
+    raise workspace_state_error(WORKSPACE_STATE_SCHEMA_NOT_EXPANDED)
+
+
+def _validate_run_event_v4_catalog(c: sqlite3.Connection) -> None:
+    columns = _run_event_columns(c)
+    if not set(_RUN_EVENT_V4_COLUMNS).issubset(columns):
+        _raise_schema_not_expanded()
+    for name in _RUN_EVENT_INDEX_NAMES:
+        sql = _run_event_catalog_sql(c, name)
+        if sql is None or "run_events" not in sql:
+            _raise_schema_not_expanded()
+    for name in _RUN_EVENT_TRIGGER_NAMES:
+        sql = _run_event_catalog_sql(c, name)
+        if (
+            sql is None
+            or WORKSPACE_STATE_INTEGRITY_ERROR not in sql
+            or "hash_body" not in sql
+            or RUN_EVENT_HASH_VERSION_V2 not in sql
+        ):
+            _raise_schema_not_expanded()
 
 
 def _apply_migrations(conn: sqlite3.Connection) -> int:
@@ -69,18 +246,37 @@ def _apply_migrations(conn: sqlite3.Connection) -> int:
             mig(conn)
             conn.execute("insert into run_event_schema_meta(version) values(?)", (i,))
             conn.commit()
+        except WorkspaceStateError:
+            conn.rollback()
+            raise
+        except sqlite3.Error as exc:
+            conn.rollback()
+            raise workspace_state_error(WORKSPACE_STATE_SCHEMA_NOT_EXPANDED) from exc
         except Exception:
             conn.rollback()
             raise
+    _validate_run_event_v4_catalog(conn)
     return max(current, len(_MIGRATIONS))
 
 
 class RunEventRepository:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, *, require_workspace_binding: bool | None = None):
         self.db_path = db_path
+        self._require_workspace_binding = validate_workspace_state_binding_mode(
+            require_workspace_binding
+        )
+        self._build_edition = workspace_state_build_edition()
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as c:
             _apply_migrations(c)
+
+    @property
+    def require_workspace_binding(self) -> bool:
+        return self._require_workspace_binding
+
+    @property
+    def build_edition(self) -> str:
+        return self._build_edition
 
     def _conn(self):
         con = sqlite3.connect(self.db_path, timeout=30)
@@ -89,7 +285,55 @@ class RunEventRepository:
         con.execute("PRAGMA busy_timeout=30000")
         return con
 
+    def _ctx_scope(self, ctx: RunContext):
+        try:
+            if self._require_workspace_binding:
+                return ctx.require_workspace_binding(stage="context")
+            return ctx.optional_workspace_binding(stage="context")
+        except WorkspaceBindingError as exc:
+            code = exc.code
+            if code not in {
+                WORKSPACE_BINDING_REQUIRED,
+                WORKSPACE_BINDING_UNTRUSTED,
+                WORKSPACE_BINDING_MISMATCH,
+            }:
+                code = WORKSPACE_BINDING_UNTRUSTED
+            raise workspace_state_error(code) from exc
+
+    @staticmethod
+    def _scope_values(authority: object) -> dict[str, object]:
+        try:
+            return {
+                "installation_scope_id": authority.installation_scope_id,
+                "tenant_id": authority.tenant_id,
+                "workspace_id": authority.workspace_id,
+                "project": authority.project_id,
+                "profile_key": authority.profile_key,
+                "agent_instance_id": authority.agent_instance_id,
+            }
+        except AttributeError as exc:
+            raise workspace_state_error(WORKSPACE_BINDING_REQUIRED) from exc
+
+    @staticmethod
+    def _scope_where(alias: str = "") -> str:
+        prefix = f"{alias}." if alias else ""
+        return (
+            f"{prefix}installation_scope_id=? and {prefix}tenant_id=? and "
+            f"{prefix}workspace_id=?"
+        )
+
+    @staticmethod
+    def _scope_params(scope: dict[str, object]) -> tuple[object, ...]:
+        return (
+            scope["installation_scope_id"],
+            scope["tenant_id"],
+            scope["workspace_id"],
+        )
+
     def append(self, ctx: RunContext, event_type: str, payload: dict | None = None) -> dict:
+        scope_snapshot = self._ctx_scope(ctx)
+        if scope_snapshot is not None:
+            return self._append_v2(ctx, scope_snapshot, event_type, payload)
         tenant_id = ctx.tenant_id or "default"
         payload_json = _json_dumps(payload or {})
         con = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
@@ -143,8 +387,112 @@ class RunEventRepository:
         finally:
             con.close()
 
+    def _append_v2(
+        self,
+        ctx: RunContext,
+        scope_snapshot: object,
+        event_type: str,
+        payload: dict | None = None,
+    ) -> dict:
+        scope = self._scope_values(scope_snapshot)
+        payload_json = _canonical_payload(payload or {})
+        con = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=30000")
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "select max(seq) from run_events where tenant_id=? and run_id=?",
+                (scope["tenant_id"], ctx.run_id),
+            ).fetchone()
+            seq = (row[0] or 0) + 1
+            event_id = str(uuid.uuid4())
+            created_at = _now_utc()
+            fields = {
+                "event_id": event_id,
+                "installation_scope_id": scope["installation_scope_id"],
+                "tenant_id": scope["tenant_id"],
+                "workspace_id": scope["workspace_id"],
+                "run_id": ctx.run_id,
+                "seq": seq,
+                "trace_id": ctx.trace_id or None,
+                "request_id": ctx.request_id or None,
+                "thread_id": ctx.thread_id or None,
+                "user_id": ctx.identity.user_id or None,
+                "project": scope["project"],
+                "profile_key": scope["profile_key"],
+                "agent_instance_id": scope["agent_instance_id"],
+                "event_type": event_type,
+                "payload_json": payload_json,
+                "created_at": created_at,
+                "hash_version": RUN_EVENT_HASH_VERSION_V2,
+            }
+            hash_body = canonical_run_event_v2(fields)
+            h = hashlib.sha256(hash_body.encode("utf-8")).hexdigest()
+            con.execute(
+                "insert into run_events("
+                "event_id,tenant_id,run_id,seq,trace_id,request_id,thread_id,"
+                "user_id,project,agent_profile,event_type,payload_json,created_at,hash,"
+                "installation_scope_id,workspace_id,profile_key,agent_instance_id,"
+                "workspace_version,agent_instance_version,hash_version,hash_body"
+                ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    event_id,
+                    scope["tenant_id"],
+                    ctx.run_id,
+                    seq,
+                    ctx.trace_id or None,
+                    ctx.request_id or None,
+                    ctx.thread_id or None,
+                    ctx.identity.user_id or None,
+                    scope["project"],
+                    scope["profile_key"],
+                    event_type,
+                    payload_json,
+                    created_at,
+                    h,
+                    scope["installation_scope_id"],
+                    scope["workspace_id"],
+                    scope["profile_key"],
+                    scope["agent_instance_id"],
+                    _RUN_EVENT_WORKSPACE_VERSION,
+                    _RUN_EVENT_AGENT_INSTANCE_VERSION,
+                    RUN_EVENT_HASH_VERSION_V2,
+                    hash_body,
+                ),
+            )
+            con.execute("COMMIT")
+            out = dict(fields)
+            out["workspace_version"] = _RUN_EVENT_WORKSPACE_VERSION
+            out["agent_instance_version"] = _RUN_EVENT_AGENT_INSTANCE_VERSION
+            out["agent_profile"] = scope["profile_key"]
+            out["hash_body"] = hash_body
+            out["hash"] = h
+            out["payload"] = payload or {}
+            return out
+        except WorkspaceStateError:
+            con.execute("ROLLBACK")
+            raise
+        except sqlite3.IntegrityError as exc:
+            con.execute("ROLLBACK")
+            message = str(exc)
+            code = (
+                WORKSPACE_STATE_INTEGRITY_ERROR
+                if WORKSPACE_STATE_INTEGRITY_ERROR in message
+                else WORKSPACE_STATE_SCHEMA_NOT_EXPANDED
+            )
+            raise workspace_state_error(code) from exc
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+        finally:
+            con.close()
+
     def insert_event(self, event: dict) -> dict:
         """Insert an already materialized event, used by dual-write secondaries."""
+        if event.get("hash_version") == RUN_EVENT_HASH_VERSION_V2:
+            return self._insert_event_v2(event)
         payload_json = event.get("payload_json") or _json_dumps(event.get("payload") or {})
         fields = {
             "event_id": event["event_id"],
@@ -184,12 +532,122 @@ class RunEventRepository:
             out["payload"] = {}
         return out
 
-    def list_by_run(self, tenant_id: str, run_id: str, limit: int = 500) -> list[dict]:
+    def _insert_event_v2(self, event: dict) -> dict:
+        fields = {
+            "event_id": event.get("event_id"),
+            "installation_scope_id": event.get("installation_scope_id"),
+            "tenant_id": event.get("tenant_id") or "default",
+            "workspace_id": event.get("workspace_id"),
+            "run_id": event.get("run_id"),
+            "seq": int(event.get("seq") or 0),
+            "trace_id": event.get("trace_id"),
+            "request_id": event.get("request_id"),
+            "thread_id": event.get("thread_id"),
+            "user_id": event.get("user_id"),
+            "project": event.get("project"),
+            "profile_key": event.get("profile_key"),
+            "agent_instance_id": event.get("agent_instance_id"),
+            "event_type": event.get("event_type"),
+            "payload_json": event.get("payload_json")
+            or _canonical_payload(event.get("payload") or {}),
+            "created_at": event.get("created_at"),
+            "hash_version": RUN_EVENT_HASH_VERSION_V2,
+        }
+        hash_body = event.get("hash_body")
+        if type(hash_body) is not str or not hash_body:
+            raise workspace_state_error(WORKSPACE_STATE_INTEGRITY_ERROR)
+        try:
+            canonical_body = canonical_run_event_v2(fields)
+        except WorkspaceStateError:
+            raise
+        if hash_body != canonical_body:
+            raise workspace_state_error(WORKSPACE_STATE_INTEGRITY_ERROR)
+        h = event.get("hash")
+        if h != hash_run_event_v2(fields):
+            raise workspace_state_error(WORKSPACE_STATE_INTEGRITY_ERROR)
+        with self._conn() as c:
+            try:
+                c.execute(
+                    "insert into run_events("
+                    "event_id,tenant_id,run_id,seq,trace_id,request_id,thread_id,"
+                    "user_id,project,agent_profile,event_type,payload_json,created_at,hash,"
+                    "installation_scope_id,workspace_id,profile_key,agent_instance_id,"
+                    "workspace_version,agent_instance_version,hash_version,hash_body"
+                    ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        fields["event_id"],
+                        fields["tenant_id"],
+                        fields["run_id"],
+                        fields["seq"],
+                        fields["trace_id"],
+                        fields["request_id"],
+                        fields["thread_id"],
+                        fields["user_id"],
+                        fields["project"],
+                        event.get("agent_profile") or fields["profile_key"],
+                        fields["event_type"],
+                        fields["payload_json"],
+                        fields["created_at"],
+                        h,
+                        fields["installation_scope_id"],
+                        fields["workspace_id"],
+                        fields["profile_key"],
+                        fields["agent_instance_id"],
+                        int(event.get("workspace_version") or 0),
+                        int(event.get("agent_instance_version") or 0),
+                        RUN_EVENT_HASH_VERSION_V2,
+                        hash_body,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                message = str(exc)
+                if WORKSPACE_STATE_INTEGRITY_ERROR in message:
+                    raise workspace_state_error(WORKSPACE_STATE_INTEGRITY_ERROR) from exc
+                raise
+        out = dict(event)
+        try:
+            out["payload"] = json.loads(str(fields["payload_json"]))
+        except json.JSONDecodeError:
+            out["payload"] = {}
+        return out
+
+    def list_by_run(
+        self,
+        tenant_id: str,
+        run_id: str,
+        limit: int = 500,
+        *,
+        authority: object | None = None,
+    ) -> list[dict]:
         tenant_id = tenant_id or "default"
         limit = max(1, min(int(limit or 500), 1000))
+        if authority is not None:
+            scope = self._scope_values(authority)
+            if scope["tenant_id"] != tenant_id:
+                raise workspace_state_error(WORKSPACE_BINDING_MISMATCH)
+            with self._conn() as c:
+                ids = c.execute(
+                    "select event_id from run_events where "
+                    f"{self._scope_where()} and run_id=? order by seq limit ?",
+                    (*self._scope_params(scope), run_id, limit),
+                ).fetchall()
+                if not ids:
+                    return []
+                rows = c.execute(
+                    "select "
+                    + ",".join(_RUN_EVENT_V2_COLUMNS)
+                    + " from run_events where "
+                    f"{self._scope_where()} and run_id=? order by seq limit ?",
+                    (*self._scope_params(scope), run_id, limit),
+                ).fetchall()
+            return [self._decode(r) for r in rows]
         with self._conn() as c:
             rows = c.execute(
-                "select * from run_events where tenant_id=? and run_id=? order by seq limit ?",
+                "select "
+                + ",".join(_RUN_EVENT_V1_COLUMNS)
+                + " from run_events where tenant_id=? and run_id=? and "
+                + _RUN_EVENT_V1_NULL_PREDICATE
+                + " order by seq limit ?",
                 (tenant_id, run_id, limit),
             ).fetchall()
         return [self._decode(r) for r in rows]
@@ -223,7 +681,7 @@ class RunEventRepository:
                   sum(case when project is null or project='' then 1 else 0 end) as project_missing,
                   sum(case when user_id is null or user_id='' then 1 else 0 end) as owner_missing
                 from run_events
-                where tenant_id=? and run_id=?
+                where tenant_id=? and run_id=? and installation_scope_id is null
                 group by run_id
                 """,
                 (tenant_id, run_id),
@@ -265,7 +723,11 @@ class RunEventRepository:
         limit = max(1, min(int(limit or 500), 500))
         with self._conn() as c:
             rows = c.execute(
-                "select * from run_events where tenant_id=? and run_id=? order by seq asc limit ?",
+                "select "
+                + ",".join(_RUN_EVENT_V1_COLUMNS)
+                + " from run_events where tenant_id=? and run_id=? and "
+                + _RUN_EVENT_V1_NULL_PREDICATE
+                + " order by seq asc limit ?",
                 (tenant_id, run_id, limit),
             ).fetchall()
         return [self._decode(r) for r in rows]
@@ -275,7 +737,11 @@ class RunEventRepository:
         limit = max(1, min(int(limit or 500), 5000))
         with self._conn() as c:
             rows = c.execute(
-                "select * from run_events where tenant_id=? and thread_id=? order by rowid limit ?",
+                "select "
+                + ",".join(_RUN_EVENT_V1_COLUMNS)
+                + " from run_events where tenant_id=? and thread_id=? and "
+                + _RUN_EVENT_V1_NULL_PREDICATE
+                + " order by rowid limit ?",
                 (tenant_id, thread_id, limit),
             ).fetchall()
         return [self._decode(r) for r in rows]
@@ -286,12 +752,20 @@ class RunEventRepository:
         with self._conn() as c:
             if project:
                 rows = c.execute(
-                    "select * from run_events where tenant_id=? and project=? order by rowid desc limit ?",
+                    "select "
+                    + ",".join(_RUN_EVENT_V1_COLUMNS)
+                    + " from run_events where tenant_id=? and project=? and "
+                    + _RUN_EVENT_V1_NULL_PREDICATE
+                    + " order by rowid desc limit ?",
                     (tenant_id, project, limit),
                 ).fetchall()
             else:
                 rows = c.execute(
-                    "select * from run_events where tenant_id=? order by rowid desc limit ?",
+                    "select "
+                    + ",".join(_RUN_EVENT_V1_COLUMNS)
+                    + " from run_events where tenant_id=? and "
+                    + _RUN_EVENT_V1_NULL_PREDICATE
+                    + " order by rowid desc limit ?",
                     (tenant_id, limit),
                 ).fetchall()
         return [self._decode(r) for r in reversed(rows)]
@@ -301,12 +775,20 @@ class RunEventRepository:
         with self._conn() as c:
             if project:
                 rows = c.execute(
-                    "select * from run_events where project=? order by rowid desc limit ?",
+                    "select "
+                    + ",".join(_RUN_EVENT_V1_COLUMNS)
+                    + " from run_events where project=? and "
+                    + _RUN_EVENT_V1_NULL_PREDICATE
+                    + " order by rowid desc limit ?",
                     (project, limit),
                 ).fetchall()
             else:
                 rows = c.execute(
-                    "select * from run_events order by rowid desc limit ?",
+                    "select "
+                    + ",".join(_RUN_EVENT_V1_COLUMNS)
+                    + " from run_events where "
+                    + _RUN_EVENT_V1_NULL_PREDICATE
+                    + " order by rowid desc limit ?",
                     (limit,),
                 ).fetchall()
         return [self._decode(r) for r in reversed(rows)]
@@ -352,7 +834,7 @@ class RunEventRepository:
                   count(*) as event_count,
                   max(rowid) as last_rowid
                 from run_events
-                where {where_sql}
+                where {where_sql} and {_RUN_EVENT_V1_NULL_PREDICATE}
                 group by run_id
                 order by last_rowid desc
                 limit ?
@@ -361,7 +843,12 @@ class RunEventRepository:
             ).fetchall()
             out = []
             for group in groups:
-                latest = c.execute("select * from run_events where rowid=?", (group["last_rowid"],)).fetchone()
+                latest = c.execute(
+                    "select "
+                    + ",".join(_RUN_EVENT_V1_COLUMNS)
+                    + " from run_events where rowid=?",
+                    (group["last_rowid"],),
+                ).fetchone()
                 latest_decoded = self._decode(latest) if latest else {}
                 out.append(
                     {
@@ -385,6 +872,37 @@ class RunEventRepository:
     @staticmethod
     def _decode(row: sqlite3.Row) -> dict:
         out = dict(row)
+        if out.get("hash_version") == RUN_EVENT_HASH_VERSION_V2:
+            hash_body = out.get("hash_body")
+            if (
+                type(hash_body) is not str
+                or hashlib.sha256(hash_body.encode("utf-8")).hexdigest() != out.get("hash")
+            ):
+                raise workspace_state_error(WORKSPACE_STATE_INTEGRITY_ERROR)
+            fields = {
+                key: out.get(key)
+                for key in (
+                    "event_id",
+                    "installation_scope_id",
+                    "tenant_id",
+                    "workspace_id",
+                    "run_id",
+                    "seq",
+                    "trace_id",
+                    "request_id",
+                    "thread_id",
+                    "user_id",
+                    "project",
+                    "profile_key",
+                    "agent_instance_id",
+                    "event_type",
+                    "payload_json",
+                    "created_at",
+                    "hash_version",
+                )
+            }
+            if canonical_run_event_v2(fields) != hash_body:
+                raise workspace_state_error(WORKSPACE_STATE_INTEGRITY_ERROR)
         try:
             out["payload"] = json.loads(out.get("payload_json") or "{}")
         except json.JSONDecodeError:

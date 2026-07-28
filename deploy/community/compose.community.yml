@@ -10,12 +10,18 @@ services:
     environment:
       VANGO_DEPLOYMENT_PURPOSE: demo
       VANGO_DEPLOYMENT_ROLE: demo
+    user: "10001:10001"
     ports:
       - "127.0.0.1:${VANGO_AGENT_HOST_PORT:-18000}:8000"
     read_only: true
+    volumes:
+      - community-data:/app/data
     tmpfs:
       - /tmp:size=128m,mode=1777
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+volumes:
+  community-data:

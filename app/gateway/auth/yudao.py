@@ -8,11 +8,15 @@ mock 模式：无 yudao 时用本地 token→快照表自测。
 """
 from __future__ import annotations
 
+import copy
 import logging
+import os
 import time
+from collections.abc import Mapping
 
 import httpx
 
+from app.edition.build import PRODUCT_EDITION
 from vango_harness.context import Identity
 
 logger = logging.getLogger(__name__)
@@ -22,7 +26,8 @@ class TransientAuthError(Exception):
     """yudao 瞬时不可达（超时/连接错/5xx）——非'token 无效'，不应负缓存、应允许立即重试。"""
 
 
-# mock 快照（无 yudao Java 时自测；token → 权限快照）
+# Legacy mock snapshots are test fixtures only.  They are never enabled in the
+# Community build and other builds must opt in explicitly.
 _ANALYST_PERMISSIONS = [
     "agent:biao:notice:search",
     "agent:biao:notice:stats",
@@ -51,7 +56,7 @@ _VIEWER_PERMISSIONS = [
     "agent:system:memory:write",
 ]
 
-_MOCK_SNAPSHOTS = {
+_LEGACY_MOCK_SNAPSHOTS = {
     "tok-alice": {
         "userId": "alice", "roles": ["admin"], "permissions": ["*"],
         "tenantId": "mock-tenant", "deptId": 1, "dataScope": "ALL", "regionScope": "",
@@ -70,16 +75,127 @@ _MOCK_SNAPSHOTS = {
     },
 }
 
+_COMMUNITY_BOOTSTRAP_TOKEN_ENV = "VANGO_COMMUNITY_BOOTSTRAP_TOKEN"
+_COMMUNITY_BOOTSTRAP_TOKEN_MIN_LENGTH = 32
+_COMMUNITY_TOKEN_PLACEHOLDERS = frozenset(
+    {
+        "changeme",
+        "change-me",
+        "example",
+        "password",
+        "replace-me",
+        "replace-with-your-own-token",
+        "secret",
+        "token",
+        "your-token",
+    }
+)
+
+
+def _validate_community_bootstrap_token(value: str | None) -> str:
+    """Validate a local Community bootstrap bearer without exposing it.
+
+    This is deliberately a conservative startup check, not an entropy proof.
+    It rejects short, repeated, placeholder and legacy ``tok-*`` values while
+    still accepting tokens produced by ``secrets.token_urlsafe`` or an
+    equivalent password manager.
+    """
+
+    token = str(value or "")
+    lowered = token.lower()
+    if (
+        not token
+        or token != token.strip()
+        or len(token) < _COMMUNITY_BOOTSTRAP_TOKEN_MIN_LENGTH
+        or any(char.isspace() for char in token)
+        or lowered.startswith("tok-")
+        or lowered in _COMMUNITY_TOKEN_PLACEHOLDERS
+        or any(placeholder in lowered for placeholder in _COMMUNITY_TOKEN_PLACEHOLDERS)
+        or len(set(token)) < 10
+    ):
+        raise ValueError(
+            "community mock auth requires a high-entropy "
+            f"{_COMMUNITY_BOOTSTRAP_TOKEN_ENV}; generate one locally with "
+            "Python secrets.token_urlsafe(48)"
+        )
+    return token
+
+
+def _community_bootstrap_snapshot() -> dict:
+    return {
+        "userId": "community-bootstrap-admin",
+        "roles": ["admin"],
+        "permissions": ["*"],
+        "tenantId": "community-local",
+        "deptId": 1,
+        "dataScope": "ALL",
+        "regionScope": "",
+    }
+
 
 class YudaoAuth:
-    def __init__(self, base_url: str, mode: str = "mock", cache_ttl: int = 60,
-                 agent_permission_path: str = "/system/auth/get-agent-permission", tenant_id: str | int | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        mode: str = "mock",
+        cache_ttl: int = 60,
+        agent_permission_path: str = "/system/auth/get-agent-permission",
+        tenant_id: str | int | None = None,
+        *,
+        mock_snapshots: Mapping[str, Mapping] | None = None,
+        allow_legacy_mock_snapshots: bool = False,
+        community_bootstrap_token: str | None = None,
+    ):
         self.base_url = base_url.rstrip("/")
-        self.mode = mode
+        self.mode = str(mode).strip().lower()
         self.ttl = cache_ttl
         self.path = agent_permission_path
         self.tenant_id = tenant_id
         self._cache: dict[str, tuple[float, Identity | None]] = {}  # token -> (expire_ts, Identity|None负缓存)
+        self._mock_snapshots = self._build_mock_snapshots(
+            mock_snapshots=mock_snapshots,
+            allow_legacy=allow_legacy_mock_snapshots,
+            community_bootstrap_token=community_bootstrap_token,
+        )
+
+    def _build_mock_snapshots(
+        self,
+        *,
+        mock_snapshots: Mapping[str, Mapping] | None,
+        allow_legacy: bool,
+        community_bootstrap_token: str | None,
+    ) -> dict[str, dict]:
+        if self.mode != "mock":
+            return {}
+
+        supplied = {
+            str(token): copy.deepcopy(dict(snapshot))
+            for token, snapshot in (mock_snapshots or {}).items()
+        }
+        if PRODUCT_EDITION == "community":
+            if allow_legacy:
+                raise ValueError(
+                    "community build forbids legacy fixed mock tokens"
+                )
+            token = _validate_community_bootstrap_token(
+                community_bootstrap_token
+                if community_bootstrap_token is not None
+                else os.environ.get(_COMMUNITY_BOOTSTRAP_TOKEN_ENV)
+            )
+            unexpected = set(supplied) - {token}
+            if unexpected:
+                raise ValueError(
+                    "community mock snapshots may only bind the configured bootstrap token"
+                )
+            snapshot = supplied.get(token) or _community_bootstrap_snapshot()
+            if not snapshot.get("userId"):
+                raise ValueError("community bootstrap snapshot requires userId")
+            return {token: snapshot}
+
+        if allow_legacy:
+            for token, snapshot in _LEGACY_MOCK_SNAPSHOTS.items():
+                supplied.setdefault(token, copy.deepcopy(snapshot))
+        return supplied
 
     def _headers(self, token: str) -> dict:
         h = {"Authorization": f"Bearer {token}"}
@@ -89,7 +205,7 @@ class YudaoAuth:
 
     async def _fetch(self, token: str) -> dict | None:
         if self.mode == "mock":
-            return _MOCK_SNAPSHOTS.get(token)
+            return self._mock_snapshots.get(token)
         headers = self._headers(token)
         transient = False  # 区分'yudao 明确判定无效' 与 'yudao 瞬时不可达'
         # 仅记录端点判定结果（状态码/失败类型），不含响应正文、token、PII —— 用于排查 401 归因。

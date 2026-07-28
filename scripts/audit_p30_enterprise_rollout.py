@@ -545,7 +545,7 @@ def audit_static_safety(
     control_api_text: str,
     routes_text: str,
 ) -> dict[str, Any]:
-    p00_action_inventory_present = "HTTP routes | 140" in p00_text and "独立 machine-code actions | 150" in p00_text
+    p00_action_inventory_present = "HTTP routes | 141" in p00_text and "独立 machine-code actions | 151" in p00_text
     p08_gate_model_present = all(term in p08_text for term in ("Global", "Per-action", "Pilot-ready", "Enterprise-ready"))
     p17_cohort_plan_present = "control_v2_enabled" in p17_text and "cohort" in p17_text and "shadow diff" in p17_text
     openapi_sdk_contract_present = "openapi:" in openapi_text and "paths:" in openapi_text

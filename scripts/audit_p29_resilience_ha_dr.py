@@ -517,7 +517,10 @@ def audit_static_safety(
     scheduler_dispatcher_present = "SchedulerProvider" in gateway_text and "ImDispatcher" in gateway_text
     scheduler_global_scan_guard_present = "scheduler_global_scan_approved" in scheduler_text
     im_lease_static_present = "lease_next_dispatch" in im_store_text and "leader_lease_expires_at" in im_store_text
-    pg_pool_present = "PgConnectionPool" in persistence_text and "SimpleConnectionPool" in pg_repo_text
+    pg_pool_present = "PgConnectionPool" in persistence_text and (
+        "SimpleConnectionPool" in pg_repo_text
+        or "ThreadedConnectionPool" in pg_repo_text
+    )
     p20_lower = p20_adr_text.lower()
     backup_static_present = "backup/restore rpo/rto" in p20_lower and (
         "restore to new target" in p20_lower or "restores to a new target" in p20_lower

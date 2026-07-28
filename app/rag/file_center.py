@@ -593,7 +593,6 @@ class FileCenterStore:
             max_attempts = int(row["max_attempts"] or self.config.max_attempts)
             terminal = permanent or attempts >= max_attempts
             status = "failed" if terminal else "queued"
-            step = row["step"] or "queued"
             next_run_at = (now + timedelta(seconds=min(300, 2 ** min(attempts, 8)))).isoformat(timespec="seconds")
             finished_at = now.isoformat(timespec="seconds") if terminal else None
             c.execute(

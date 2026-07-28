@@ -93,6 +93,39 @@ def test_admin_readiness_summary_returns_authorized_redacted_summary(monkeypatch
     assert "D:/secret/local.db" not in str(data)
 
 
+def test_admin_readiness_summary_includes_workspace_binding_metrics(monkeypatch):
+    async def admin_identity(request, fallback_user="demo-user"):
+        return _ident()
+
+    async def fake_readiness():
+        return {
+            "ok": True,
+            "dependencies": {
+                "workspace_binding_metrics": {
+                    "ok": True,
+                    "rejection_total": 2,
+                    "state_shadow_total": 1,
+                    "content_included": False,
+                    "detail": "D:/secret/local.db",
+                },
+            },
+        }
+
+    monkeypatch.setattr(main, "_identity", admin_identity)
+    monkeypatch.setattr(main, "_gateway_readiness_status", fake_readiness)
+
+    resp = TestClient(main.app).get("/v1/admin/readiness-summary")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    metrics = data["dependencies"]["workspace_binding_metrics"]
+    assert metrics["ok"] is True
+    assert metrics["rejection_total"] == 2
+    assert metrics["state_shadow_total"] == 1
+    assert "detail" not in metrics
+    assert "secret" not in str(data)
+
+
 def test_p02_cors_policy_allows_local_non_public_wildcard_config():
     origins = main.validate_cors_startup_policy(
         {

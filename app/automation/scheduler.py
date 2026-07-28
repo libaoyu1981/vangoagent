@@ -123,6 +123,7 @@ class SchedulerProvider:
                 )
             )
         except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
             receipt = {
                 "schema_version": "p1h-7.delivery-receipt.v1",
                 "status": "failed",
@@ -140,7 +141,7 @@ class SchedulerProvider:
                     job_id,
                     run["run_id"],
                     status="failed",
-                    error=f"{type(exc).__name__}: {exc}",
+                    error=error,
                     receipt=receipt,
                     next_run_at=next_run_at if periodic else None,
                     keep_enabled_on_failure=periodic,

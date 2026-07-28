@@ -27,6 +27,8 @@ cd ../..
 ```
 
 The release owner and independent reviewer must then compare the SBOMs with
-  `THIRD-PARTY-NOTICES/`, run `python tools/release/verify_public_tree.py . --require-release-metadata`,
+`THIRD-PARTY-NOTICES/`, write provenance with
+`python tools/community_release/write_sbom_provenance.py --candidate . --generator release-owner-reviewed-sbom`,
+run `python tools/release/verify_public_tree.py . --require-release-metadata`,
 record the source commit and SHA-256 values in the GitHub release notes, and
 only then publish the release.

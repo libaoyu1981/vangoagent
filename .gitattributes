@@ -1,3 +1,9 @@
 # Customer-side and CI shell scripts must remain executable after a Windows
 # checkout and must therefore never be rewritten to CRLF.
 *.sh text eol=lf
+
+# Release evidence and SBOM artifacts are hash-addressed byte streams. Do not
+# let checkout/checkin line-ending conversion change their SHA-256 values.
+release/COMMUNITY-EXPORT-MANIFEST.json -text
+release/SBOM-PROVENANCE.json -text
+sbom/*.cdx.json -text

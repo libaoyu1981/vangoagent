@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import sys
 from pathlib import Path
 
 
@@ -25,6 +24,8 @@ REQUIRED_LEGAL_FILES = (
 
 REQUIRED_RELEASE_METADATA = (
     "THIRD-PARTY-NOTICES/README.md",
+    "release/COMMUNITY-EXPORT-MANIFEST.json",
+    "release/SBOM-PROVENANCE.json",
     "sbom/python.cdx.json",
     "sbom/node.cdx.json",
     "sbom/jvm.cdx.json",
@@ -47,6 +48,13 @@ LEGAL_REVIEW_MARKERS = (
 
 FORBIDDEN_PATH_PARTS = (
     "app/licensing/",
+    "app/enterprise_rollout/",
+    "app/projects/biao/",
+    "evals/rag/",
+    "app/gateway/biao_pilot.py",
+    "skills/biao-assistant/",
+    "skills/biao-brief/",
+    "public/static/imgs/projects/biao-logo.webp",
     "tools/license_authority/",
     "yudao-module-vango-license/",
     "compose.customer-production",
@@ -63,6 +71,9 @@ TEXT_RULES = {
     "aws-access-key": re.compile(rb"AKIA[0-9A-Z]{16}"),
     "enterprise-request-code": re.compile(rb"VANGO-REQ-V1\\."),
     "enterprise-license-protocol": re.compile(rb"VANGO-LICENSE-V1\\x00"),
+    "biao-project-import": re.compile(rb"(?:BiaoProject|app\.projects\.biao)"),
+    "biao-skill-package": re.compile(rb"(?:biao-assistant|biao-brief)"),
+    "biao-dsn": re.compile(rb"BIAO_PG_DSN|biao\.pg_dsn"),
 }
 
 SKIP_SUFFIXES = {
@@ -98,10 +109,31 @@ SBOM_PATHS = frozenset(
     }
 )
 MAX_SBOM_BYTES = 32 * 1024 * 1024
+EXPORT_MANIFEST_PATH = "release/COMMUNITY-EXPORT-MANIFEST.json"
+SBOM_PROVENANCE_PATH = "release/SBOM-PROVENANCE.json"
+SBOM_PROVENANCE_SCHEMA_VERSION = "community-sbom-provenance-v1"
 
 
 def _relative(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
+
+
+def _read_json_object(path: Path) -> dict:
+    try:
+        decoded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
 
 
 def _has_legal_review_marker(relative: str, content: bytes) -> bool:
@@ -132,6 +164,45 @@ def _validate_sbom(path: Path, relative: str, findings: list[tuple[str, str]]) -
         findings.append(("invalid-cyclonedx-sbom", relative))
 
 
+def _validate_sbom_provenance(root: Path, findings: list[tuple[str, str]]) -> None:
+    manifest_path = root / EXPORT_MANIFEST_PATH
+    provenance_path = root / SBOM_PROVENANCE_PATH
+    manifest = _read_json_object(manifest_path)
+    provenance = _read_json_object(provenance_path)
+    if not manifest:
+        findings.append(("invalid-export-manifest", EXPORT_MANIFEST_PATH))
+        return
+    if not provenance:
+        findings.append(("invalid-sbom-provenance", SBOM_PROVENANCE_PATH))
+        return
+    source_head = manifest.get("source_head")
+    manifest_sha256 = _sha256_file(manifest_path)
+    if provenance.get("schema_version") != SBOM_PROVENANCE_SCHEMA_VERSION:
+        findings.append(("invalid-sbom-provenance-schema", SBOM_PROVENANCE_PATH))
+    if not isinstance(source_head, str) or not source_head:
+        findings.append(("export-manifest-source-head-missing", EXPORT_MANIFEST_PATH))
+    elif provenance.get("source_head") != source_head:
+        findings.append(("sbom-provenance-source-head-mismatch", SBOM_PROVENANCE_PATH))
+    if provenance.get("export_manifest_sha256") != manifest_sha256:
+        findings.append(("sbom-provenance-manifest-hash-mismatch", SBOM_PROVENANCE_PATH))
+    items = provenance.get("items")
+    if not isinstance(items, dict):
+        findings.append(("invalid-sbom-provenance-items", SBOM_PROVENANCE_PATH))
+        return
+    for relative in sorted(SBOM_PATHS):
+        item = items.get(relative)
+        if not isinstance(item, dict):
+            findings.append(("sbom-provenance-item-missing", relative))
+            continue
+        if item.get("source_head") != source_head:
+            findings.append(("sbom-provenance-item-source-head-mismatch", relative))
+        if item.get("export_manifest_sha256") != manifest_sha256:
+            findings.append(("sbom-provenance-item-manifest-hash-mismatch", relative))
+        sbom_path = root / relative
+        if sbom_path.is_file() and item.get("sha256") != _sha256_file(sbom_path):
+            findings.append(("sbom-provenance-item-hash-mismatch", relative))
+
+
 def verify(
     root: Path, *, require_release_metadata: bool = False
 ) -> list[tuple[str, str]]:
@@ -144,6 +215,11 @@ def verify(
         for required in REQUIRED_RELEASE_METADATA:
             if not (root / required).is_file():
                 findings.append(("missing-release-metadata", required))
+        if (
+            (root / EXPORT_MANIFEST_PATH).is_file()
+            and (root / SBOM_PROVENANCE_PATH).is_file()
+        ):
+            _validate_sbom_provenance(root, findings)
     if (root / "RELEASE-BLOCKED.md").exists():
         findings.append(("legal-review-not-complete", "RELEASE-BLOCKED.md"))
     for path in sorted(root.rglob("*")):
@@ -157,6 +233,13 @@ def verify(
         # The public verifier carries its own forbidden-pattern definitions.
         # Scanning those literal detector expressions would be a false positive.
         if relative == "tools/release/verify_public_tree.py":
+            continue
+        # The export manifest is release evidence and intentionally records
+        # excluded private/community-ineligible paths. It is not executable
+        # product content.
+        if relative == EXPORT_MANIFEST_PATH:
+            continue
+        if relative == SBOM_PROVENANCE_PATH:
             continue
         lowered = relative.lower()
         if any(part in lowered for part in FORBIDDEN_PATH_PARTS):

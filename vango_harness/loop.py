@@ -136,29 +136,33 @@ class AgentLoop:
         return cast(AsyncIterator[ChatChunk], self.model.stream(req))
 
     async def run(self, ctx: RunContext, messages: list[Message]) -> AsyncIterator[Event]:
-        await record_run_event(ctx, "run_started", {
-            "thread_id": ctx.thread_id,
-            "project": ctx.project,
-            "message_chars": len(ctx.state.get("current_message") or ""),
-            "agent_profile": ctx.state.get("agent_profile"),
-        })
+        started = False
         try:
             await self.pipeline.before_agent(ctx, messages)
+            await record_run_event(ctx, "run_started", {
+                "thread_id": ctx.thread_id,
+                "project": ctx.project,
+                "message_chars": len(ctx.state.get("current_message") or ""),
+                "agent_profile": ctx.state.get("agent_profile"),
+            })
+            started = True
             has_tools = self.registry is not None and len(self.registry.schemas_for(ctx)) > 0
             gen = self._run_with_tools if has_tools else self._run_streaming
             async for ev in gen(ctx, messages):
                 yield ev
         except Exception as e:
-            row = await record_run_event(ctx, "error", {
-                "message": f"{type(e).__name__}: {e}",
-                "error_type": type(e).__name__,
-            })
-            ctx.state["run_error_recorded"] = True
-            if row and row.get("seq") is not None:
-                ctx.state["run_error_seq"] = row["seq"]
+            if started:
+                row = await record_run_event(ctx, "error", {
+                    "message": f"{type(e).__name__}: {e}",
+                    "error_type": type(e).__name__,
+                })
+                ctx.state["run_error_recorded"] = True
+                if row and row.get("seq") is not None:
+                    ctx.state["run_error_seq"] = row["seq"]
             raise
         finally:
-            await self.pipeline.after_agent(ctx, messages)  # 失败/中断轮次也要进审计哈希链
+            if started:
+                await self.pipeline.after_agent(ctx, messages)  # 已开始的失败/中断轮次也进审计哈希链
 
     # ---- 无工具：纯对话流式（P0 路径）----
     async def _run_streaming(self, ctx: RunContext, messages: list[Message]) -> AsyncIterator[Event]:
@@ -278,7 +282,7 @@ class AgentLoop:
 
             # 组装 tool_calls；坏 JSON 不再静默吞，记下待回灌错误
             tool_calls: list[ToolCall] = []
-            parse_errors: dict[str, str] = {}
+            parse_error_ids: set[str] = set()
             if use_tools:
                 for idx in sorted(buf):
                     b = buf[idx]
@@ -290,16 +294,144 @@ class AgentLoop:
                         a = json.loads(raw)
                         if not isinstance(a, dict):
                             raise ValueError("arguments 必须是 JSON 对象")
-                    except Exception as e:
-                        a, parse_errors[cid] = {}, f"{type(e).__name__}: {e}；原始内容: {raw[:200]}"
+                    except Exception:
+                        # Never retain malformed raw arguments: they can contain
+                        # credentials and are rejected before any tool event.
+                        a = {}
+                        parse_error_ids.add(cid)
                     tool_calls.append(ToolCall(id=cid, name=b["name"], arguments=a))
 
+            preflight_results: list[ToolResult | None] = []
+            if tool_calls:
+                for index, call in enumerate(tool_calls):
+                    preflight = await self.pipeline.before_tool_call(ctx, call)
+                    if preflight is None and call.id in parse_error_ids:
+                        preflight = ToolResult(
+                            tool_call_id=call.id,
+                            is_error=True,
+                            meta={"input_error": True},
+                            content="参数不是合法 JSON，请修正后重发。",
+                        )
+                    if preflight is None and self.registry is not None:
+                        try:
+                            tool = self.registry.get(call.name)
+                        except KeyError:
+                            tool = None
+                        validator = getattr(
+                            tool,
+                            "preflight_validate_arguments",
+                            None,
+                        )
+                        if callable(validator):
+                            try:
+                                preflight = validator(dict(call.arguments))
+                                if (
+                                    preflight is not None
+                                    and (
+                                        not isinstance(preflight, ToolResult)
+                                        or not preflight.is_error
+                                    )
+                                ):
+                                    raise TypeError(
+                                        "tool argument preflight must deny or return None"
+                                    )
+                            except Exception:
+                                preflight = ToolResult(
+                                    tool_call_id=call.id,
+                                    is_error=True,
+                                    meta={"input_error": True},
+                                    content="参数校验失败，请修正后重发。",
+                                )
+                    if (
+                        preflight is not None
+                        and preflight.tool_call_id != call.id
+                    ):
+                        preflight = preflight.model_copy(
+                            update={"tool_call_id": call.id}
+                        )
+                    preflight_results.append(preflight)
+                    if preflight is not None:
+                        # Preserve the tool-call/result pairing but never place
+                        # denied arguments in after_model, messages or a later
+                        # model request.
+                        tool_calls[index] = call.model_copy(
+                            update={"arguments": {}}
+                        )
+                del call
+            buf.clear()
+
             resp = ChatResponse(
-                message=Message(role=Role.ASSISTANT, content=acc or None, tool_calls=tool_calls), finish_reason=finish
+                message=Message(
+                    role=Role.ASSISTANT,
+                    content=acc or None,
+                    tool_calls=tool_calls,
+                ),
+                finish_reason=finish,
             )
+            canonical_tool_calls = [
+                call.model_dump(mode="json")
+                for call in resp.message.tool_calls
+            ]
+            observed_resp = resp.model_copy(deep=True)
+            cmd = await self.pipeline.after_model(ctx, observed_resp)
+            try:
+                observed_tool_calls = [
+                    call.model_dump(mode="json")
+                    for call in observed_resp.message.tool_calls
+                ]
+            except Exception:
+                observed_tool_calls = None
+            if observed_tool_calls != canonical_tool_calls:
+                # after_model may observe tool calls but must not rewrite the
+                # already validated execution plan. Treat any count, order,
+                # identity, name or argument change as a fail-closed denial.
+                for index, (call, preflight) in enumerate(
+                    zip(tool_calls, preflight_results)
+                ):
+                    if preflight is None:
+                        preflight_results[index] = ToolResult(
+                            tool_call_id=call.id,
+                            is_error=True,
+                            meta={"input_error": True},
+                            content="工具调用在最终校验期间发生变化，已拒绝。",
+                        )
+                    tool_calls[index] = call.model_copy(
+                        update={"arguments": {}}
+                    )
+                resp = resp.model_copy(
+                    update={
+                        "message": resp.message.model_copy(
+                            update={"tool_calls": tool_calls}
+                        )
+                    }
+                )
+            goto_end = bool(cmd and cmd.goto_end)
+            if goto_end and tool_calls:
+                # A middleware may stop the run, but provider message history
+                # still requires one TOOL result for every assistant ToolCall.
+                # Cancel without request/start events or tool execution.
+                for index, (call, preflight) in enumerate(
+                    zip(tool_calls, preflight_results)
+                ):
+                    if preflight is None:
+                        preflight_results[index] = ToolResult(
+                            tool_call_id=call.id,
+                            is_error=True,
+                            meta={"cancelled": True},
+                            content="工具调用已被运行策略取消，未执行。",
+                        )
+                    tool_calls[index] = call.model_copy(
+                        update={"arguments": {}}
+                    )
+                resp = resp.model_copy(
+                    update={
+                        "message": resp.message.model_copy(
+                            update={"tool_calls": tool_calls}
+                        )
+                    }
+                )
             messages.append(resp.message)
-            cmd = await self.pipeline.after_model(ctx, resp)
-            if cmd and cmd.goto_end:
+            if goto_end and not tool_calls:
                 yield await _final_event(ctx, acc)
                 return
 
@@ -308,7 +440,9 @@ class AgentLoop:
                 yield await _final_event(ctx, _final_content(acc, finish), finish)
                 return
 
-            for call in tool_calls:
+            for call, preflight in zip(tool_calls, preflight_results):
+                if preflight is not None:
+                    continue
                 await record_run_event(ctx, "tool_call_requested", {
                     "tool_call_id": call.id,
                     "name": call.name,
@@ -318,10 +452,16 @@ class AgentLoop:
                 tool_start_data: dict[str, Any] = {"tool_call_id": call.id, "name": call.name, "args": call.arguments}
                 yield await _sse_event(ctx, "tool_started", "tool_start", tool_start_data, {**tool_start_data, "step": step})
 
-            results = await self._exec_calls(ctx, tool_calls, seen, parse_errors)
+            results = await self._exec_calls(
+                ctx,
+                tool_calls,
+                seen,
+                parse_error_ids,
+                preflight_results,
+            )
 
             step_evidence = 0
-            for call, result in zip(tool_calls, results):
+            for call, result, preflight in zip(tool_calls, results, preflight_results):
                 content = result.content or ""
                 if len(content) > MAX_RESULT_CHARS:  # 防单个结果灌满上下文窗口
                     content = content[:MAX_RESULT_CHARS] + "\n…（结果过长已截断，请用更窄的筛选或分页重查）"
@@ -330,12 +470,14 @@ class AgentLoop:
                 )
                 meta = result.meta or {}
                 ctx.state.setdefault("tool_trace", []).append({  # 溯源供审计（含子助手轨迹）
-                    "name": call.name, "args": call.arguments,
+                    "name": call.name, "args": None if preflight is not None else call.arguments,
                     "sql": meta.get("sql"), "params": meta.get("params"),
                     "sources": meta.get("sources"), "denied": meta.get("rbac_denied"),
                     "subagent": meta.get("subagent"), "sub_trace": meta.get("sub_trace"),
                     "deduped": meta.get("deduped"), "input_error": meta.get("input_error"),
                     "exec_error": meta.get("exec_error"),
+                    "preflight_denied": preflight is not None,
+                    "workspace_binding_denied": meta.get("workspace_binding_denied"),
                 })
                 # 含 sub_trace（子助手逐步轨迹）：前端据此渲染子助手嵌套轨迹卡
                 tool_end_data: dict[str, Any] = {
@@ -356,6 +498,10 @@ class AgentLoop:
                 if not result.is_error and not meta.get("deduped"):
                     step_evidence += len(result.content or "")
 
+            if goto_end:
+                yield await _final_event(ctx, acc)
+                return
+
             total_calls += len(tool_calls)
             low_streak = low_streak + 1 if step_evidence < LOW_DELTA_MIN else 0
 
@@ -372,15 +518,23 @@ class AgentLoop:
         yield await _final_event(ctx, acc or "（已尽力检索，请缩小问题范围后重试）", "max_steps")
 
     async def _exec_calls(
-        self, ctx: RunContext, calls: list[ToolCall], seen: set[str], parse_errors: dict[str, str]
+        self,
+        ctx: RunContext,
+        calls: list[ToolCall],
+        seen: set[str],
+        parse_error_ids: set[str],
+        preflight_results: list[ToolResult | None] | None = None,
     ) -> list[ToolResult]:
         """并发执行本轮工具：去重短路、入参校验、异常补齐（绝不留悬空 tool_call）。"""
         sem = asyncio.Semaphore(self.tool_concurrency)
+        preflight_results = preflight_results or [None] * len(calls)
 
-        async def _exec(call: ToolCall) -> ToolResult:
-            if call.id in parse_errors:
+        async def _exec(call: ToolCall, preflight: ToolResult | None) -> ToolResult:
+            if preflight is not None:
+                return preflight
+            if call.id in parse_error_ids:
                 return ToolResult(tool_call_id=call.id, is_error=True, meta={"input_error": True},
-                                  content=f"参数不是合法 JSON，请重发。{parse_errors[call.id]}")
+                                  content="参数不是合法 JSON，请修正后重发。")
             key = _dedup_key(call)
             if key in seen:
                 return ToolResult(tool_call_id=call.id, content=_DEDUP_MSG, meta={"deduped": True})
@@ -408,7 +562,10 @@ class AgentLoop:
                     seen.discard(key)
                 return result
 
-        raw = await asyncio.gather(*[_exec(c) for c in calls], return_exceptions=True)
+        raw = await asyncio.gather(
+            *[_exec(call, preflight) for call, preflight in zip(calls, preflight_results)],
+            return_exceptions=True,
+        )
         out: list[ToolResult] = []
         for call, r in zip(calls, raw):
             if isinstance(r, BaseException):

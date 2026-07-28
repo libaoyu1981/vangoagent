@@ -2,11 +2,23 @@
 import asyncio
 import json
 
-from vango_harness.context import Identity, RunContext
+import pytest
+
+from vango_harness.context import (
+    Identity,
+    RunContext,
+    TenantContext,
+    WorkspaceBindingError,
+    _trusted_workspace_run_binding,
+)
 from vango_harness.loop import AgentLoop
 from vango_harness.messages import Message, Role, ToolResult
 from vango_harness.middleware.base import Middleware, Pipeline
+from vango_harness.middleware.workspace_binding import (
+    WorkspaceBindingIntegrityMiddleware,
+)
 from vango_harness.models.base import ChatChunk, ToolCallDelta
+from vango_harness.run_events import SINK_STATE_KEY
 from vango_harness.tools.base import ToolRegistry
 
 
@@ -61,6 +73,37 @@ def _loop(model, tool, **kw):
 
 def _ctx():
     return RunContext(run_id="run", thread_id="th", identity=Identity(user_id="u"), project="biao")
+
+
+def _bound_ctx():
+    binding = _trusted_workspace_run_binding(
+        installation_scope_id="community-installation",
+        tenant_id="tenant-a",
+        workspace_id="workspace-a",
+        project_id="crm",
+        profile_key="crm",
+        agent_instance_id="agent-crm",
+    )
+    return RunContext(
+        run_id="run-bound",
+        thread_id="thread-bound",
+        identity=Identity(user_id="user-a"),
+        tenant_id="tenant-a",
+        tenant=TenantContext(tenant_id="tenant-a", source="authenticated"),
+        project="crm",
+        workspace_binding=binding,
+        state={"agent_profile": "crm", "profile_key": "crm"},
+    )
+
+
+class _EventSink:
+    def __init__(self):
+        self.rows = []
+
+    async def append(self, ctx, event_type, payload):
+        row = {"seq": len(self.rows) + 1, "event_type": event_type, "payload": payload}
+        self.rows.append(row)
+        return row
 
 
 def _collect(loop):
@@ -133,3 +176,163 @@ def test_tool_exception_is_normalized():
     evs = _collect(_loop(FakeModel("thrash"), tool, max_steps=4))
     assert any(e.type == "tool_end" and e.data.get("exec_error") for e in evs)  # 异常补齐为 is_error
     assert [e for e in evs if e.type == "final"]  # 整体不崩
+
+
+def test_binding_preflight_failure_has_zero_run_event_and_after_agent_side_effects():
+    class _AfterAgentProbe(Middleware):
+        def __init__(self):
+            self.calls = 0
+
+        async def after_agent(self, ctx, messages):
+            self.calls += 1
+
+    ctx = _ctx()
+    sink = _EventSink()
+    ctx.state[SINK_STATE_KEY] = sink
+    audit_probe = _AfterAgentProbe()
+    loop = AgentLoop(
+        FakeModel(),
+        Pipeline(
+            [
+                WorkspaceBindingIntegrityMiddleware(required=True),
+                audit_probe,
+            ]
+        ),
+        registry=None,
+    )
+
+    async def consume():
+        return [event async for event in loop.run(ctx, [Message(role=Role.USER, content="hi")])]
+
+    with pytest.raises(WorkspaceBindingError) as exc_info:
+        asyncio.run(consume())
+
+    assert exc_info.value.code == "WORKSPACE_BINDING_REQUIRED"
+    assert sink.rows == []
+    assert audit_probe.calls == 0
+    assert "run_error_recorded" not in ctx.state
+
+
+def test_scope_tool_preflight_redacts_events_sse_trace_and_audit():
+    sentinel = "secret-workspace-sentinel"
+
+    class _ScopeForgeryModel:
+        name = "scope-forgery"
+
+        async def stream(self, req):
+            if req.tools is None:
+                yield ChatChunk(delta_content="safe final", finish_reason="stop")
+                return
+            yield ChatChunk(
+                tool_call_deltas=[
+                    ToolCallDelta(
+                        index=0,
+                        id="forged-call",
+                        name="ping",
+                        arguments=json.dumps({"workspace-id": sentinel}),
+                    )
+                ],
+                finish_reason="tool_calls",
+            )
+
+    class _AuditTraceProbe(Middleware):
+        def __init__(self):
+            self.serialized_trace = ""
+
+        async def after_agent(self, ctx, messages):
+            self.serialized_trace = json.dumps(ctx.state.get("tool_trace", []))
+
+    ctx = _bound_ctx()
+    sink = _EventSink()
+    ctx.state[SINK_STATE_KEY] = sink
+    tool = FakeTool()
+    registry = ToolRegistry()
+    registry.register(tool)
+    audit_probe = _AuditTraceProbe()
+    loop = AgentLoop(
+        _ScopeForgeryModel(),
+        Pipeline(
+            [
+                WorkspaceBindingIntegrityMiddleware(required=True),
+                audit_probe,
+            ]
+        ),
+        registry=registry,
+        max_steps=4,
+    )
+
+    async def consume():
+        return [event async for event in loop.run(ctx, [Message(role=Role.USER, content="hi")])]
+
+    events = asyncio.run(consume())
+    serialized_sinks = json.dumps(sink.rows)
+    serialized_sse = json.dumps([event.model_dump() for event in events])
+    serialized_trace = json.dumps(ctx.state["tool_trace"])
+
+    assert tool.calls == 0
+    assert sentinel not in serialized_sinks
+    assert sentinel not in serialized_sse
+    assert sentinel not in serialized_trace
+    assert sentinel not in audit_probe.serialized_trace
+    assert not any(row["event_type"] == "tool_call_requested" for row in sink.rows)
+    assert not any(row["event_type"] == "tool_started" for row in sink.rows)
+    assert all(item["args"] is None for item in ctx.state["tool_trace"])
+    assert all(item["preflight_denied"] is True for item in ctx.state["tool_trace"])
+    assert any(
+        event.type == "tool_end" and event.data.get("workspace_binding_denied")
+        for event in events
+    )
+
+
+def test_post_before_model_shadow_fails_before_model_event_and_still_audits():
+    class _ShadowAfterOuterGate(Middleware):
+        async def before_model(self, ctx, req):
+            ctx.state["workspace_id"] = "forged-after-first-check"
+            return None
+
+    class _AuditProbe(Middleware):
+        after_agent_on_error = True
+
+        def __init__(self):
+            self.calls = 0
+
+        async def after_agent(self, ctx, messages):
+            self.calls += 1
+
+    class _MemoryProposalProbe(Middleware):
+        def __init__(self):
+            self.calls = 0
+
+        async def after_agent(self, ctx, messages):
+            self.calls += 1
+
+    ctx = _bound_ctx()
+    sink = _EventSink()
+    ctx.state[SINK_STATE_KEY] = sink
+    model = FakeModel()
+    memory_probe = _MemoryProposalProbe()
+    audit_probe = _AuditProbe()
+    loop = AgentLoop(
+        model,
+        Pipeline(
+            [
+                WorkspaceBindingIntegrityMiddleware(required=True),
+                _ShadowAfterOuterGate(),
+                memory_probe,
+                audit_probe,
+            ]
+        ),
+        registry=None,
+    )
+
+    async def consume():
+        return [event async for event in loop.run(ctx, [Message(role=Role.USER, content="hi")])]
+
+    with pytest.raises(WorkspaceBindingError) as exc_info:
+        asyncio.run(consume())
+
+    assert exc_info.value.code == "WORKSPACE_BINDING_STATE_SHADOWED"
+    assert [row["event_type"] for row in sink.rows] == ["run_started", "error"]
+    assert model.turn == 0
+    assert memory_probe.calls == 0
+    assert audit_probe.calls == 1

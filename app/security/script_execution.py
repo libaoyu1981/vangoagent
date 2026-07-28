@@ -37,6 +37,7 @@ def resolve_script_execution_enabled(
     *,
     environ: Mapping[str, str],
     production_or_public: bool,
+    community_edition: bool = False,
 ) -> bool:
     """Return whether the in-process script tool may be registered."""
 
@@ -45,7 +46,10 @@ def resolve_script_execution_enabled(
     requested_raw: Any = environ.get("VANGO_RUN_SKILL_SCRIPT_ENABLED")
     if requested_raw is None:
         requested_raw = runtime.get("run_skill_script_enabled")
-    requested = _as_bool(requested_raw, default=not production_or_public)
+    requested = _as_bool(
+        requested_raw,
+        default=not production_or_public and not community_edition,
+    )
 
     executor_requested = _as_bool(
         environ.get("VANGO_SCRIPT_SKILL_EXECUTOR_ENABLED"),
@@ -55,6 +59,11 @@ def resolve_script_execution_enabled(
         raise ScriptExecutionPolicyError(
             "isolated script-skill executor is not implemented; keep "
             "VANGO_SCRIPT_SKILL_EXECUTOR_ENABLED=false"
+        )
+    if community_edition and requested:
+        raise ScriptExecutionPolicyError(
+            "community source edition forbids in-process run_skill_script; "
+            "set VANGO_RUN_SKILL_SCRIPT_ENABLED=false"
         )
     if production_or_public and requested:
         raise ScriptExecutionPolicyError(

@@ -49,7 +49,7 @@ def render(o: dict) -> str:
     over = [r for r in recs if r[3] > 0]    # 自研少计（HIS>自研）
     top = sorted(recs, key=lambda r: abs(r[4]), reverse=True)[:15]
 
-    L = [f"# 业务对账报告（自研系统 vs 卫生院 HIS · 检测量一致性）\n",
+    L = ["# 业务对账报告（自研系统 vs 卫生院 HIS · 检测量一致性）\n",
          "> ⚠️ HIS 数据为**模拟**（客户未提供）；下方演示对账+差异归因流程，接入真实 HIS 即为实账。\n",
          "## 对账总览",
          f"- 客户 {len(recs)} 家，**{n_diff} 家检测量不一致**",

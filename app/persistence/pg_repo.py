@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -18,11 +19,35 @@ import psycopg2.extras
 import psycopg2.pool
 
 from app.memory.retrieval import bm25_rank, rrf_fuse
-from vango_harness.context import RunContext
+from vango_harness.context import RunContext, WorkspaceBindingError
 from vango_harness.messages import ToolCall
 
-from .approval_repo import ApprovalPreconditionFailed
+from .approval_repo import (
+    APPROVAL_IDEMPOTENCY_KEY_VERSION_V2,
+    APPROVAL_REQUEST_HASH_VERSION_V2,
+    APPROVAL_RESOLUTION_HASH_VERSION_V2,
+    ApprovalIdempotencyConflict,
+    ApprovalPreconditionFailed,
+    _digest,
+    _scope_hash,
+    approval_request_hash_v2,
+    approval_resolution_hash_v2,
+)
 from .audit_crypto import HMAC_VERSION, chain_date_from_ts, chain_hash, finalize_audit_verification, sign_audit_record, verify_audit_signature
+from app.workspaces.state_scope import (
+    RUN_EVENT_HASH_VERSION_V2,
+    WORKSPACE_BINDING_MISMATCH,
+    WORKSPACE_BINDING_REQUIRED,
+    WORKSPACE_BINDING_UNTRUSTED,
+    WORKSPACE_STATE_INTEGRITY_ERROR,
+    canonical_run_event_v2,
+    hash_run_event_v2,
+    require_workspace_state_authority,
+    validate_workspace_state_binding_mode,
+    workspace_state_build_edition,
+    workspace_state_error,
+)
+from app.persistence.workspace_state_sqlite import normalize_state_access
 
 PG_SCHEMA_SQL = """
 create table if not exists conversations(
@@ -323,6 +348,204 @@ create index if not exists idx_pg_messages_tenant_content
   on messages(tenant_id, conversation_id, created_at);
 """
 
+CORE_STATE_04C5_PG_MIGRATION_SQL = """
+alter table conversations add column if not exists installation_scope_id text;
+alter table conversations add column if not exists workspace_id text;
+alter table conversations add column if not exists profile_key text;
+alter table conversations add column if not exists agent_instance_id text;
+alter table conversations add column if not exists workspace_version bigint;
+alter table conversations add column if not exists agent_instance_version bigint;
+alter table conversations add column if not exists scope_version text;
+create index if not exists idx_pg_conv_workspace_scope
+  on conversations(installation_scope_id, tenant_id, workspace_id, project, profile_key, agent_instance_id);
+
+alter table messages add column if not exists installation_scope_id text;
+alter table messages add column if not exists workspace_id text;
+alter table messages add column if not exists project text;
+alter table messages add column if not exists profile_key text;
+alter table messages add column if not exists agent_instance_id text;
+alter table messages add column if not exists workspace_version bigint;
+alter table messages add column if not exists agent_instance_version bigint;
+alter table messages add column if not exists replication_id text;
+alter table messages add column if not exists hash_version text;
+alter table messages add column if not exists hash_body text;
+create unique index if not exists idx_pg_messages_replication_id
+  on messages(replication_id) where replication_id is not null;
+create index if not exists idx_pg_messages_workspace_scope
+  on messages(installation_scope_id, tenant_id, workspace_id, project, profile_key, agent_instance_id, conversation_id, id);
+
+alter table memory add column if not exists installation_scope_id text;
+alter table memory add column if not exists workspace_id text;
+alter table memory add column if not exists agent_instance_id text;
+alter table memory add column if not exists workspace_version bigint;
+alter table memory add column if not exists agent_instance_version bigint;
+alter table memory add column if not exists replication_id text;
+alter table memory add column if not exists hash_version text;
+alter table memory add column if not exists hash_body text;
+create unique index if not exists idx_pg_memory_replication_id
+  on memory(replication_id) where replication_id is not null;
+create index if not exists idx_pg_memory_workspace_scope
+  on memory(installation_scope_id, tenant_id, workspace_id, project, profile_key, agent_instance_id, updated_at desc);
+
+alter table run_events add column if not exists installation_scope_id text;
+alter table run_events add column if not exists workspace_id text;
+alter table run_events add column if not exists profile_key text;
+alter table run_events add column if not exists agent_instance_id text;
+alter table run_events add column if not exists workspace_version bigint;
+alter table run_events add column if not exists agent_instance_version bigint;
+alter table run_events add column if not exists hash_version text;
+alter table run_events add column if not exists hash_body text;
+create index if not exists idx_pg_run_events_workspace_run
+  on run_events(installation_scope_id, tenant_id, workspace_id, run_id, seq);
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint where conname = 'run_events_v2_scope_complete'
+  ) then
+    alter table run_events add constraint run_events_v2_scope_complete
+      check (
+        hash_version is null
+        or (
+          hash_version = 'workspace-run-event-v2'
+          and installation_scope_id is not null
+          and tenant_id is not null
+          and workspace_id is not null
+          and project is not null
+          and profile_key is not null
+          and agent_instance_id is not null
+          and workspace_version is not null
+          and agent_instance_version is not null
+          and hash_body is not null
+        )
+      ) not valid;
+  end if;
+end $$;
+
+alter table audit add column if not exists scope_kind text;
+alter table audit add column if not exists installation_scope_id text;
+alter table audit add column if not exists workspace_id text;
+alter table audit add column if not exists profile_key text;
+alter table audit add column if not exists agent_instance_id text;
+alter table audit add column if not exists workspace_version bigint;
+alter table audit add column if not exists agent_instance_version bigint;
+alter table audit add column if not exists hash_version text;
+create index if not exists idx_pg_audit_workspace_chain
+  on audit(installation_scope_id, tenant_id, workspace_id, chain_date, id);
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint where conname = 'audit_v2_scope_complete'
+  ) then
+    alter table audit add constraint audit_v2_scope_complete
+      check (
+        hash_version is null
+        or scope_kind = 'platform'
+        or (
+          scope_kind = 'workspace'
+          and installation_scope_id is not null
+          and tenant_id is not null
+          and workspace_id is not null
+          and profile_key is not null
+          and agent_instance_id is not null
+          and workspace_version is not null
+          and agent_instance_version is not null
+        )
+      ) not valid;
+  end if;
+end $$;
+
+alter table approval_requests add column if not exists installation_scope_id text;
+alter table approval_requests add column if not exists workspace_id text;
+alter table approval_requests add column if not exists profile_key text;
+alter table approval_requests add column if not exists agent_instance_id text;
+alter table approval_requests add column if not exists workspace_version bigint;
+alter table approval_requests add column if not exists agent_instance_version bigint;
+alter table approval_requests add column if not exists request_hash_version text;
+alter table approval_requests add column if not exists request_hash text;
+alter table approval_requests add column if not exists idempotency_key_version text;
+alter table approval_requests add column if not exists idempotency_scope_hash text;
+alter table approval_requests add column if not exists dispatch_state text;
+alter table approval_requests add column if not exists active_operation_id text;
+create index if not exists idx_pg_approval_requests_workspace_scope
+  on approval_requests(installation_scope_id, tenant_id, workspace_id, project, profile_key, agent_instance_id, status);
+
+create table if not exists approval_content_refs(
+  content_ref_id text primary key,
+  approval_id text not null references approval_requests(approval_id),
+  tenant_id text not null,
+  installation_scope_id text,
+  workspace_id text,
+  project text,
+  profile_key text,
+  agent_instance_id text,
+  workspace_version bigint,
+  agent_instance_version bigint,
+  content_ref text not null,
+  redaction_json jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null
+);
+create index if not exists idx_pg_approval_content_refs_request
+  on approval_content_refs(approval_id);
+
+create table if not exists approval_operations(
+  operation_id text primary key,
+  approval_id text not null references approval_requests(approval_id),
+  tenant_id text not null,
+  installation_scope_id text,
+  workspace_id text,
+  project text,
+  profile_key text,
+  agent_instance_id text,
+  workspace_version bigint,
+  agent_instance_version bigint,
+  status text not null,
+  dispatch_state text not null,
+  commit_fence text,
+  idempotency_key text,
+  request_hash text,
+  request_hash_version text,
+  resolution_hash text,
+  resolution_hash_version text,
+  decided_by text,
+  decision_reason text,
+  expected_version text,
+  ticket text,
+  result_json jsonb,
+  error text,
+  created_at timestamptz not null,
+  updated_at timestamptz not null
+);
+create unique index if not exists idx_pg_approval_operations_request_active
+  on approval_operations(approval_id)
+  where dispatch_state in ('claimed', 'dispatched');
+create index if not exists idx_pg_approval_operations_workspace_scope
+  on approval_operations(installation_scope_id, tenant_id, workspace_id, project, profile_key, agent_instance_id, status);
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint where conname = 'approval_operations_v2_scope_complete'
+  ) then
+    alter table approval_operations add constraint approval_operations_v2_scope_complete
+      check (
+        request_hash_version is null
+        or (
+          installation_scope_id is not null
+          and tenant_id is not null
+          and workspace_id is not null
+          and project is not null
+          and profile_key is not null
+          and agent_instance_id is not null
+          and workspace_version is not null
+          and agent_instance_version is not null
+        )
+      ) not valid;
+  end if;
+end $$;
+"""
+
+_PG_CORE_STATE_WORKSPACE_VERSION_V2 = 1
+_PG_CORE_STATE_AGENT_INSTANCE_VERSION_V2 = 1
+
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -344,37 +567,70 @@ def _json_value(value: Any, fallback: Any) -> Any:
 
 
 class PgConnectionPool:
-    def __init__(self, dsn: str, *, minconn: int = 1, maxconn: int = 5):
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        minconn: int = 1,
+        maxconn: int = 5,
+        checkout_timeout: float = 30.0,
+    ):
         if not dsn:
             raise ValueError("PostgreSQL DSN is required when persistence PG backend is enabled")
+        if minconn < 1 or maxconn < minconn:
+            raise ValueError("PostgreSQL pool sizes must satisfy 1 <= minconn <= maxconn")
+        if checkout_timeout <= 0:
+            raise ValueError("PostgreSQL checkout_timeout must be positive")
         self.dsn = dsn
         self.minconn = minconn
         self.maxconn = maxconn
-        self._pool: psycopg2.pool.SimpleConnectionPool | None = None
+        self.checkout_timeout = float(checkout_timeout)
+        self._pool: psycopg2.pool.ThreadedConnectionPool | None = None
+        self._pool_init_lock = threading.Lock()
+        self._checkout_slots = threading.BoundedSemaphore(maxconn)
 
-    def _ensure_pool(self) -> psycopg2.pool.SimpleConnectionPool:
-        if self._pool is None:
-            self._pool = psycopg2.pool.SimpleConnectionPool(
-                self.minconn,
-                self.maxconn,
-                self.dsn,
-                cursor_factory=psycopg2.extras.RealDictCursor,
-            )
+    def _ensure_pool(self) -> psycopg2.pool.ThreadedConnectionPool:
+        if self._pool is not None:
+            return self._pool
+        with self._pool_init_lock:
+            if self._pool is None:
+                self._pool = psycopg2.pool.ThreadedConnectionPool(
+                    self.minconn,
+                    self.maxconn,
+                    self.dsn,
+                    cursor_factory=psycopg2.extras.RealDictCursor,
+                )
         return self._pool
 
     @contextmanager
     def connection(self):
-        pool = self._ensure_pool()
-        con = pool.getconn()
+        if not self._checkout_slots.acquire(timeout=self.checkout_timeout):
+            raise psycopg2.pool.PoolError(
+                "PostgreSQL connection pool checkout timed out"
+            )
         try:
-            yield con
-        except Exception:
+            pool = self._ensure_pool()
+            con = pool.getconn()
             try:
-                con.rollback()
+                yield con
+            except Exception:
+                try:
+                    con.rollback()
+                finally:
+                    raise
             finally:
-                raise
+                close_connection = bool(con.closed)
+                if not close_connection:
+                    try:
+                        # A pooled connection must never leak transaction or
+                        # autocommit state into the next checkout.
+                        con.rollback()
+                        con.autocommit = False
+                    except psycopg2.Error:
+                        close_connection = True
+                pool.putconn(con, close=close_connection)
         finally:
-            pool.putconn(con)
+            self._checkout_slots.release()
 
     def ensure_schema(self) -> None:
         with self.connection() as con:
@@ -382,6 +638,7 @@ class PgConnectionPool:
             with con.cursor() as cur:
                 cur.execute(PG_SCHEMA_SQL)
                 cur.execute(P1_CLOSE_PG_MIGRATION_SQL)
+                cur.execute(CORE_STATE_04C5_PG_MIGRATION_SQL)
 
     def check(self) -> dict:
         with self.connection() as con:
@@ -397,11 +654,77 @@ class PgConnectionPool:
             self._pool = None
 
 
+def _coerce_pg_pool(pool: PgConnectionPool | str | Any) -> Any:
+    if isinstance(pool, PgConnectionPool) or hasattr(pool, "connection"):
+        return pool
+    return PgConnectionPool(pool)
+
+
+def _workspace_binding_mode(require_workspace_binding: bool | None) -> tuple[bool, str]:
+    return (
+        validate_workspace_state_binding_mode(require_workspace_binding),
+        workspace_state_build_edition(),
+    )
+
+
+def _context_scope_or_error(ctx: RunContext, *, required: bool) -> Any:
+    try:
+        if required:
+            return ctx.require_workspace_binding(stage="context")
+        return ctx.optional_workspace_binding(stage="context")
+    except WorkspaceBindingError as exc:
+        code = exc.code
+        if code not in {
+            WORKSPACE_BINDING_REQUIRED,
+            WORKSPACE_BINDING_UNTRUSTED,
+            WORKSPACE_BINDING_MISMATCH,
+        }:
+            code = WORKSPACE_BINDING_UNTRUSTED
+        raise workspace_state_error(code) from exc
+
+
+def _scope_values(scope: Any) -> dict[str, Any]:
+    try:
+        return {
+            "installation_scope_id": scope.installation_scope_id,
+            "tenant_id": scope.tenant_id,
+            "workspace_id": scope.workspace_id,
+            "project": scope.project_id,
+            "profile_key": scope.profile_key,
+            "agent_instance_id": scope.agent_instance_id,
+        }
+    except AttributeError as exc:
+        raise workspace_state_error(WORKSPACE_BINDING_REQUIRED) from exc
+
+
+def _authority_or_none(authority: object | None) -> Any | None:
+    if authority is None:
+        return None
+    return require_workspace_state_authority(authority)
+
+
 class PgApprovalRepository:
-    def __init__(self, pool: PgConnectionPool | str, *, ensure_schema: bool = True):
-        self.pool = pool if isinstance(pool, PgConnectionPool) else PgConnectionPool(pool)
+    def __init__(
+        self,
+        pool: PgConnectionPool | str,
+        *,
+        ensure_schema: bool = True,
+        require_workspace_binding: bool | None = None,
+    ):
+        self.pool = _coerce_pg_pool(pool)
+        self._require_workspace_binding, self._build_edition = _workspace_binding_mode(
+            require_workspace_binding
+        )
         if ensure_schema:
             self.pool.ensure_schema()
+
+    @property
+    def require_workspace_binding(self) -> bool:
+        return self._require_workspace_binding
+
+    @property
+    def build_edition(self) -> str:
+        return self._build_edition
 
     def create_or_get(
         self,
@@ -411,11 +734,18 @@ class PgApprovalRepository:
         idempotency_key: str,
         draft: dict,
     ) -> dict:
-        raise ApprovalPreconditionFailed(
-            "approval_pg_p04_adapter_required",
-            "PostgreSQL approval writes require the P04/P14 content_ref and operation adapter before they can be enabled.",
-            status_code=501,
+        scope_snapshot = _context_scope_or_error(
+            ctx,
+            required=self._require_workspace_binding,
         )
+        if scope_snapshot is not None:
+            return self._create_or_get_v2(
+                ctx,
+                call,
+                idempotency_key=idempotency_key,
+                draft=draft,
+                scope_snapshot=scope_snapshot,
+            )
         tenant_id = ctx.tenant_id or "default"
         now = _now()
         with self.pool.connection() as con:
@@ -453,6 +783,135 @@ class PgApprovalRepository:
                         _json_dumps(call.arguments),
                         _json_dumps(draft),
                         now,
+                        now,
+                    ),
+                )
+                cur.execute("select * from approval_requests where approval_id=%s", (approval_id,))
+                row = cur.fetchone()
+            con.commit()
+        return self._decode(row)
+
+    def _create_or_get_v2(
+        self,
+        ctx: RunContext,
+        call: ToolCall,
+        *,
+        idempotency_key: str,
+        draft: dict,
+        scope_snapshot: object,
+    ) -> dict:
+        scope = _scope_values(scope_snapshot)
+        now = _now()
+        args_digest = _digest(call.arguments or {})
+        draft_digest = _digest(draft or {})
+        request_hash = approval_request_hash_v2(
+            scope=scope,
+            workspace_version=_PG_CORE_STATE_WORKSPACE_VERSION_V2,
+            agent_instance_version=_PG_CORE_STATE_AGENT_INSTANCE_VERSION_V2,
+            tool_name=call.name,
+            args_digest=args_digest,
+            draft_digest=draft_digest,
+            idempotency_key=idempotency_key,
+        )
+        idempotency_scope_hash = _scope_hash(scope, idempotency_key)
+        content_ref = f"approval-content:{uuid.uuid4()}"
+        content_ref_id = str(uuid.uuid4())
+        with self.pool.connection() as con:
+            con.autocommit = False
+            with con.cursor() as cur:
+                cur.execute(
+                    """
+                    select * from approval_requests
+                    where tenant_id=%s and project=%s and tool_name=%s and idempotency_key=%s
+                    """,
+                    (scope["tenant_id"], scope["project"], call.name, idempotency_key),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    if existing.get("workspace_id") != scope["workspace_id"]:
+                        raise workspace_state_error("WORKSPACE_STATE_LEGACY_UNIQUE_CONFLICT")
+                    if existing.get("request_hash") == request_hash:
+                        con.commit()
+                        return self._decode(existing)
+                    raise ApprovalIdempotencyConflict()
+                approval_id = str(uuid.uuid4())
+                cur.execute(
+                    """
+                    insert into approval_requests(
+                      approval_id,tenant_id,run_id,trace_id,request_id,thread_id,user_id,
+                      project,tool_name,tool_call_id,status,idempotency_key,args_json,draft_json,
+                      created_at,updated_at,installation_scope_id,workspace_id,profile_key,
+                      agent_instance_id,workspace_version,agent_instance_version,
+                      request_hash_version,request_hash,idempotency_key_version,
+                      idempotency_scope_hash,dispatch_state
+                    ) values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    """,
+                    (
+                        approval_id,
+                        scope["tenant_id"],
+                        ctx.run_id,
+                        ctx.trace_id,
+                        ctx.request_id,
+                        ctx.thread_id,
+                        ctx.identity.user_id,
+                        scope["project"],
+                        call.name,
+                        call.id,
+                        "pending",
+                        idempotency_key,
+                        _json_dumps({"digest": args_digest, "raw_recorded": False}),
+                        _json_dumps(
+                            {
+                                "digest": draft_digest,
+                                "content_ref": content_ref,
+                                "classification": (draft or {}).get(
+                                    "classification",
+                                    "confidential",
+                                ),
+                            }
+                        ),
+                        now,
+                        now,
+                        scope["installation_scope_id"],
+                        scope["workspace_id"],
+                        scope["profile_key"],
+                        scope["agent_instance_id"],
+                        _PG_CORE_STATE_WORKSPACE_VERSION_V2,
+                        _PG_CORE_STATE_AGENT_INSTANCE_VERSION_V2,
+                        APPROVAL_REQUEST_HASH_VERSION_V2,
+                        request_hash,
+                        APPROVAL_IDEMPOTENCY_KEY_VERSION_V2,
+                        idempotency_scope_hash,
+                        "pending",
+                    ),
+                )
+                cur.execute(
+                    """
+                    insert into approval_content_refs(
+                      content_ref_id,approval_id,tenant_id,installation_scope_id,workspace_id,
+                      project,profile_key,agent_instance_id,workspace_version,
+                      agent_instance_version,content_ref,redaction_json,created_at
+                    ) values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s)
+                    """,
+                    (
+                        content_ref_id,
+                        approval_id,
+                        scope["tenant_id"],
+                        scope["installation_scope_id"],
+                        scope["workspace_id"],
+                        scope["project"],
+                        scope["profile_key"],
+                        scope["agent_instance_id"],
+                        _PG_CORE_STATE_WORKSPACE_VERSION_V2,
+                        _PG_CORE_STATE_AGENT_INSTANCE_VERSION_V2,
+                        content_ref,
+                        _json_dumps(
+                            {
+                                "arguments_digest": args_digest,
+                                "draft_digest": draft_digest,
+                                "raw_recorded": False,
+                            }
+                        ),
                         now,
                     ),
                 )
@@ -533,11 +992,20 @@ class PgApprovalRepository:
         request_hash: str | None = None,
         expected_version: str | None = None,
         ticket: str | None = None,
+        authority: object | None = None,
     ) -> dict | None:
-        raise ApprovalPreconditionFailed(
-            "approval_pg_p04_adapter_required",
-            "PostgreSQL approval decisions require the P04/P14 content_ref and operation adapter before they can be enabled.",
-            status_code=501,
+        return self._begin_decision(
+            tenant_id,
+            approval_id,
+            decided_by,
+            reason,
+            decision="reject",
+            status="rejected",
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            expected_version=expected_version,
+            ticket=ticket,
+            authority=authority,
         )
 
     def begin_commit(
@@ -551,12 +1019,40 @@ class PgApprovalRepository:
         request_hash: str | None = None,
         expected_version: str | None = None,
         ticket: str | None = None,
+        authority: object | None = None,
     ) -> dict | None:
-        raise ApprovalPreconditionFailed(
-            "approval_pg_p04_adapter_required",
-            "PostgreSQL approval external commit requires the P04/P14 content_ref and operation adapter before it can be enabled.",
-            status_code=501,
+        return self._begin_decision(
+            tenant_id,
+            approval_id,
+            decided_by,
+            reason,
+            decision="approve",
+            status="committing",
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            expected_version=expected_version,
+            ticket=ticket,
+            authority=authority,
         )
+
+    def _begin_decision(
+        self,
+        tenant_id: str,
+        approval_id: str,
+        decided_by: str,
+        reason: str | None,
+        *,
+        decision: str,
+        status: str,
+        idempotency_key: str | None,
+        request_hash: str | None,
+        expected_version: str | None,
+        ticket: str | None,
+        authority: object | None,
+    ) -> dict | None:
+        snapshot = _authority_or_none(authority)
+        if self._require_workspace_binding and snapshot is None:
+            raise workspace_state_error(WORKSPACE_BINDING_REQUIRED)
         tenant_id = tenant_id or "default"
         now = _now()
         with self.pool.connection() as con:
@@ -570,16 +1066,94 @@ class PgApprovalRepository:
                 if row is None:
                     con.commit()
                     return None
+                if snapshot is not None and (
+                    row.get("installation_scope_id") != snapshot.installation_scope_id
+                    or row.get("workspace_id") != snapshot.workspace_id
+                    or row.get("agent_instance_id") != snapshot.agent_instance_id
+                ):
+                    con.commit()
+                    return None
+                is_v2 = row.get("request_hash_version") == APPROVAL_REQUEST_HASH_VERSION_V2
+                if is_v2:
+                    if not idempotency_key:
+                        raise ApprovalPreconditionFailed(
+                            "approval_idempotency_key_required",
+                            "Approval resolve idempotency key is required.",
+                        )
+                    expected_hash = approval_resolution_hash_v2(
+                        row,
+                        decision=decision,
+                        reason=reason or "",
+                        ticket=ticket or "",
+                        expected_version=expected_version or "",
+                        idempotency_key=idempotency_key,
+                    )
+                    if request_hash != expected_hash:
+                        raise ApprovalPreconditionFailed(
+                            "approval_request_hash_required",
+                            "Approval resolve hash is required.",
+                        )
                 if row["status"] != "pending":
                     con.commit()
                     return self._decode(row)
+                operation_id = str(uuid.uuid4())
+                commit_fence = str(uuid.uuid4()) if decision == "approve" else None
+                cur.execute(
+                    """
+                    insert into approval_operations(
+                      operation_id,approval_id,tenant_id,installation_scope_id,workspace_id,
+                      project,profile_key,agent_instance_id,workspace_version,
+                      agent_instance_version,status,dispatch_state,commit_fence,
+                      idempotency_key,request_hash,request_hash_version,resolution_hash,
+                      resolution_hash_version,decided_by,decision_reason,expected_version,
+                      ticket,created_at,updated_at
+                    ) values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    """,
+                    (
+                        operation_id,
+                        approval_id,
+                        tenant_id,
+                        row.get("installation_scope_id"),
+                        row.get("workspace_id"),
+                        row.get("project"),
+                        row.get("profile_key"),
+                        row.get("agent_instance_id"),
+                        row.get("workspace_version"),
+                        row.get("agent_instance_version"),
+                        status,
+                        "claimed" if decision == "approve" else "terminal",
+                        commit_fence,
+                        idempotency_key,
+                        row.get("request_hash"),
+                        row.get("request_hash_version"),
+                        request_hash,
+                        APPROVAL_RESOLUTION_HASH_VERSION_V2 if is_v2 else None,
+                        decided_by,
+                        reason,
+                        expected_version,
+                        ticket,
+                        now,
+                        now,
+                    ),
+                )
                 cur.execute(
                     """
                     update approval_requests
-                    set status='committing', decided_by=%s, decision_reason=%s, decided_at=%s, updated_at=%s
+                    set status=%s, decided_by=%s, decision_reason=%s, decided_at=%s,
+                      updated_at=%s, active_operation_id=%s, dispatch_state=%s
                     where tenant_id=%s and approval_id=%s
                     """,
-                    (decided_by, reason, now, now, tenant_id, approval_id),
+                    (
+                        status,
+                        decided_by,
+                        reason,
+                        now,
+                        now,
+                        operation_id,
+                        "claimed" if decision == "approve" else "terminal",
+                        tenant_id,
+                        approval_id,
+                    ),
                 )
                 cur.execute(
                     "select * from approval_requests where tenant_id=%s and approval_id=%s",
@@ -587,13 +1161,47 @@ class PgApprovalRepository:
                 )
                 out = cur.fetchone()
             con.commit()
-        return self._decode(out) if out else None
+        decoded = self._decode(out) if out else None
+        if decoded is not None:
+            decoded["operation_id"] = operation_id
+            decoded["commit_fence"] = commit_fence
+        return decoded
 
-    def mark_committed(self, tenant_id: str, approval_id: str, result: dict) -> dict | None:
-        return self._set_terminal(tenant_id, approval_id, "committed", result=result)
+    def mark_committed(
+        self,
+        tenant_id: str,
+        approval_id: str,
+        result: dict,
+        *,
+        authority: object | None = None,
+        commit_fence: str | None = None,
+    ) -> dict | None:
+        return self._set_terminal(
+            tenant_id,
+            approval_id,
+            "committed",
+            result=result,
+            authority=authority,
+            commit_fence=commit_fence,
+        )
 
-    def mark_failed(self, tenant_id: str, approval_id: str, error: str) -> dict | None:
-        return self._set_terminal(tenant_id, approval_id, "failed", error=error)
+    def mark_failed(
+        self,
+        tenant_id: str,
+        approval_id: str,
+        error: str,
+        *,
+        authority: object | None = None,
+        commit_fence: str | None = None,
+    ) -> dict | None:
+        return self._set_terminal(
+            tenant_id,
+            approval_id,
+            "failed",
+            error=error,
+            authority=authority,
+            commit_fence=commit_fence,
+        )
 
     def _decision_update(
         self,
@@ -635,20 +1243,83 @@ class PgApprovalRepository:
         *,
         result: dict | None = None,
         error: str | None = None,
+        authority: object | None = None,
+        commit_fence: str | None = None,
     ) -> dict | None:
+        snapshot = _authority_or_none(authority)
+        if self._require_workspace_binding and snapshot is None:
+            raise workspace_state_error(WORKSPACE_BINDING_REQUIRED)
         tenant_id = tenant_id or "default"
         now = _now()
         with self.pool.connection() as con:
             con.autocommit = False
             with con.cursor() as cur:
                 cur.execute(
+                    "select * from approval_requests where tenant_id=%s and approval_id=%s for update",
+                    (tenant_id, approval_id),
+                )
+                request_row = cur.fetchone()
+                if request_row is None:
+                    con.commit()
+                    return None
+                if snapshot is not None and (
+                    request_row.get("installation_scope_id") != snapshot.installation_scope_id
+                    or request_row.get("workspace_id") != snapshot.workspace_id
+                    or request_row.get("agent_instance_id") != snapshot.agent_instance_id
+                ):
+                    con.commit()
+                    return None
+                is_v2 = request_row.get("request_hash_version") == APPROVAL_REQUEST_HASH_VERSION_V2
+                operation_id = request_row.get("active_operation_id")
+                if is_v2:
+                    if not operation_id or not commit_fence:
+                        con.commit()
+                        return None
+                    cur.execute(
+                        """
+                        select * from approval_operations
+                        where operation_id=%s and approval_id=%s and commit_fence=%s
+                        for update
+                        """,
+                        (operation_id, approval_id, commit_fence),
+                    )
+                    operation_row = cur.fetchone()
+                    if operation_row is None:
+                        con.commit()
+                        return None
+                cur.execute(
                     """
                     update approval_requests
-                    set status=%s, result_json=%s::jsonb, error=%s, updated_at=%s
+                    set status=%s, result_json=%s::jsonb, error=%s, updated_at=%s,
+                      dispatch_state=%s
                     where tenant_id=%s and approval_id=%s
                     """,
-                    (status, _json_dumps(result) if result is not None else None, error, now, tenant_id, approval_id),
+                    (
+                        status,
+                        _json_dumps(result) if result is not None else None,
+                        error,
+                        now,
+                        "terminal",
+                        tenant_id,
+                        approval_id,
+                    ),
                 )
+                if is_v2:
+                    cur.execute(
+                        """
+                        update approval_operations
+                        set status=%s, result_json=%s::jsonb, error=%s,
+                          dispatch_state='terminal', updated_at=%s
+                        where operation_id=%s
+                        """,
+                        (
+                            status,
+                            _json_dumps(result) if result is not None else None,
+                            error,
+                            now,
+                            operation_id,
+                        ),
+                    )
                 cur.execute(
                     "select * from approval_requests where tenant_id=%s and approval_id=%s",
                     (tenant_id, approval_id),
@@ -670,11 +1341,29 @@ class PgApprovalRepository:
 
 
 class PgAuditRepository:
-    def __init__(self, pool: PgConnectionPool | str, *, hmac_secret: str | None = None, ensure_schema: bool = True):
-        self.pool = pool if isinstance(pool, PgConnectionPool) else PgConnectionPool(pool)
+    def __init__(
+        self,
+        pool: PgConnectionPool | str,
+        *,
+        hmac_secret: str | None = None,
+        ensure_schema: bool = True,
+        require_workspace_binding: bool | None = None,
+    ):
+        self.pool = _coerce_pg_pool(pool)
         self.hmac_secret = hmac_secret or None
+        self._require_workspace_binding, self._build_edition = _workspace_binding_mode(
+            require_workspace_binding
+        )
         if ensure_schema:
             self.pool.ensure_schema()
+
+    @property
+    def require_workspace_binding(self) -> bool:
+        return self._require_workspace_binding
+
+    @property
+    def build_edition(self) -> str:
+        return self._build_edition
 
     async def append_audit(self, record: dict) -> None:
         tenant_id = record.get("tenant_id", "default") or "default"
@@ -769,12 +1458,14 @@ class PgAuditRepository:
             with con.cursor() as cur:
                 cur.execute(
                     """
-                    select id, tenant_id, chain_date, body, prev_hash, hash, signature, signature_version
+                    select id, tenant_id, chain_date, body, prev_hash, hash, signature,
+                      signature_version, scope_kind, hash_version
                     from audit order by id
                     """
                 )
                 rows = cur.fetchall()
         prev, verified, legacy = "", 0, 0
+        workspace_v2, platform_v2 = 0, 0
         signature_verified, signature_legacy = 0, 0
         for row in rows:
             ph = row.get("prev_hash") or ""
@@ -782,7 +1473,12 @@ class PgAuditRepository:
             h = row.get("hash")
             rid = row.get("id")
             if body is None:
-                legacy += 1
+                if row.get("scope_kind") == "workspace" and row.get("hash_version") == "workspace-audit-v2":
+                    workspace_v2 += 1
+                elif row.get("scope_kind") == "platform" and row.get("hash_version") == "workspace-audit-platform-v2":
+                    platform_v2 += 1
+                else:
+                    legacy += 1
                 if self.hmac_secret:
                     signature_legacy += 1
                 prev = h
@@ -790,11 +1486,13 @@ class PgAuditRepository:
             if ph != prev:
                 return finalize_audit_verification({"ok": False, "break_at": rid, "reason": "链断裂：prev_hash 不接续（疑删首行/截断）",
                         "verified": verified, "legacy": legacy, "total": len(rows),
+                        "workspace_v2": workspace_v2, "platform_v2": platform_v2,
                         "signature_enabled": bool(self.hmac_secret),
                         "signature_verified": signature_verified, "signature_legacy": signature_legacy}, self.hmac_secret)
             if chain_hash(body, ph) != h:
                 return finalize_audit_verification({"ok": False, "break_at": rid, "reason": "内容被篡改：hash 重算不匹配",
                         "verified": verified, "legacy": legacy, "total": len(rows),
+                        "workspace_v2": workspace_v2, "platform_v2": platform_v2,
                         "signature_enabled": bool(self.hmac_secret),
                         "signature_verified": signature_verified, "signature_legacy": signature_legacy}, self.hmac_secret)
             if self.hmac_secret:
@@ -814,12 +1512,18 @@ class PgAuditRepository:
                     if not ok:
                         return finalize_audit_verification({"ok": False, "break_at": rid, "reason": "签名被篡改：HMAC 校验不匹配",
                                 "verified": verified, "legacy": legacy, "total": len(rows),
+                                "workspace_v2": workspace_v2, "platform_v2": platform_v2,
                                 "signature_enabled": True,
                                 "signature_verified": signature_verified, "signature_legacy": signature_legacy}, self.hmac_secret)
                     signature_verified += 1
+            if row.get("scope_kind") == "workspace" and row.get("hash_version") == "workspace-audit-v2":
+                workspace_v2 += 1
+            elif row.get("scope_kind") == "platform" and row.get("hash_version") == "workspace-audit-platform-v2":
+                platform_v2 += 1
             prev = h
             verified += 1
         return finalize_audit_verification({"ok": True, "verified": verified, "legacy": legacy, "total": len(rows),
+                "workspace_v2": workspace_v2, "platform_v2": platform_v2,
                 "signature_enabled": bool(self.hmac_secret),
                 "signature_verified": signature_verified, "signature_legacy": signature_legacy}, self.hmac_secret)
 
@@ -878,13 +1582,85 @@ class PgAuditRepository:
 
 
 class PgSessionRepository:
-    def __init__(self, pool: PgConnectionPool | str, *, ensure_schema: bool = True):
-        self.pool = pool if isinstance(pool, PgConnectionPool) else PgConnectionPool(pool)
+    def __init__(
+        self,
+        pool: PgConnectionPool | str,
+        *,
+        ensure_schema: bool = True,
+        require_workspace_binding: bool | None = None,
+    ):
+        self.pool = _coerce_pg_pool(pool)
+        self._require_workspace_binding, self._build_edition = _workspace_binding_mode(
+            require_workspace_binding
+        )
         if ensure_schema:
             self.pool.ensure_schema()
 
-    def create_conversation(self, user_id: str, title: str, project: str, conv_id: str, tenant_id: str = "default") -> str:
+    @property
+    def require_workspace_binding(self) -> bool:
+        return self._require_workspace_binding
+
+    @property
+    def build_edition(self) -> str:
+        return self._build_edition
+
+    def _access(self, operation: str, tenant_id: str, **proofs):
+        return normalize_state_access(
+            operation=operation,
+            require_workspace_binding=self._require_workspace_binding,
+            build_edition=self._build_edition,
+            tenant_id=tenant_id or "default",
+            **proofs,
+        )
+
+    def create_conversation(
+        self,
+        user_id: str,
+        title: str,
+        project: str,
+        conv_id: str,
+        tenant_id: str = "default",
+        *,
+        authority=None,
+    ) -> str:
+        access = self._access("write", tenant_id, authority=authority)
         now = _now()
+        if access.mode == "authority":
+            scope = access.authority
+            if scope.project_id != project:
+                raise workspace_state_error(WORKSPACE_BINDING_MISMATCH)
+            with self.pool.connection() as con:
+                con.autocommit = False
+                with con.cursor() as cur:
+                    cur.execute(
+                        """
+                        insert into conversations(
+                          id,tenant_id,user_id,title,project,created_at,updated_at,
+                          installation_scope_id,workspace_id,profile_key,agent_instance_id,
+                          workspace_version,agent_instance_version,scope_version
+                        )
+                        values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        on conflict(tenant_id, id) do nothing
+                        """,
+                        (
+                            conv_id,
+                            scope.tenant_id,
+                            user_id,
+                            (title or "New conversation")[:40],
+                            scope.project_id,
+                            now,
+                            now,
+                            scope.installation_scope_id,
+                            scope.workspace_id,
+                            scope.profile_key,
+                            scope.agent_instance_id,
+                            scope.workspace_version,
+                            scope.agent_instance_version,
+                            "workspace-state-v2",
+                        ),
+                    )
+                con.commit()
+            return conv_id
         with self.pool.connection() as con:
             con.autocommit = False
             with con.cursor() as cur:
@@ -1046,107 +1822,36 @@ class PgSessionRepository:
 
 
 class PgMemoryRepository:
-    def __init__(self, pool: PgConnectionPool | str, *, ensure_schema: bool = True):
-        self.pool = pool if isinstance(pool, PgConnectionPool) else PgConnectionPool(pool)
+    def __init__(
+        self,
+        pool: PgConnectionPool | str,
+        *,
+        ensure_schema: bool = True,
+        require_workspace_binding: bool | None = None,
+    ):
+        self.pool = _coerce_pg_pool(pool)
+        self._require_workspace_binding, self._build_edition = _workspace_binding_mode(
+            require_workspace_binding
+        )
         if ensure_schema:
             self.pool.ensure_schema()
 
-    def add(
-        self,
-        user_id: str,
-        project: str,
-        mtype: str,
-        name: str,
-        content: str,
-        embedding: list[float],
-        tenant_id: str = "default",
-    ) -> None:
-        if not project:
-            raise ValueError("memory.add: project 不能为空")
-        now = _now()
-        with self.pool.connection() as con:
-            con.autocommit = False
-            with con.cursor() as cur:
-                cur.execute(
-                    """
-                    insert into memory(tenant_id,user_id,project,type,name,content,embedding,created_at,updated_at)
-                    values(%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    on conflict(tenant_id,user_id,project,name) do update set
-                      type=excluded.type, content=excluded.content, embedding=excluded.embedding,
-                      updated_at=excluded.updated_at
-                    """,
-                    (
-                        tenant_id or "default", user_id, project, mtype, name, content,
-                        psycopg2.extras.Json(embedding), now, now,
-                    ),
-                )
-            con.commit()
+    @property
+    def require_workspace_binding(self) -> bool:
+        return self._require_workspace_binding
 
-    def count(self, user_id: str, project: str, tenant_id: str = "default") -> int:
-        with self.pool.connection() as con:
-            con.autocommit = True
-            with con.cursor() as cur:
-                cur.execute(
-                    "select count(*) as n from memory where tenant_id=%s and user_id=%s and project=%s",
-                    (tenant_id or "default", user_id, project),
-                )
-                row = cur.fetchone()
-        return int(row["n"])
+    @property
+    def build_edition(self) -> str:
+        return self._build_edition
 
-    def list_memories(self, user_id: str, project: str, tenant_id: str = "default") -> list[dict]:
-        with self.pool.connection() as con:
-            con.autocommit = True
-            with con.cursor() as cur:
-                cur.execute(
-                    "select id,type,name,content,updated_at,tenant_id from memory "
-                    "where tenant_id=%s and user_id=%s and project=%s order by updated_at desc",
-                    (tenant_id or "default", user_id, project),
-                )
-                rows = cur.fetchall()
-        return [dict(r) for r in rows]
-
-    def delete(self, user_id: str, mem_id: int, tenant_id: str = "default") -> bool:
-        with self.pool.connection() as con:
-            con.autocommit = False
-            with con.cursor() as cur:
-                cur.execute(
-                    "delete from memory where id=%s and user_id=%s and tenant_id=%s",
-                    (mem_id, user_id, tenant_id or "default"),
-                )
-                changed = cur.rowcount > 0
-            con.commit()
-        return changed
-
-    def search(
-        self, user_id: str, project: str, query_emb: list[float], top_k: int = 5, tenant_id: str = "default"
-    ) -> list[dict]:
-        with self.pool.connection() as con:
-            con.autocommit = True
-            with con.cursor() as cur:
-                cur.execute(
-                    "select id,type,name,content,embedding from memory where tenant_id=%s and user_id=%s and project=%s",
-                    (tenant_id or "default", user_id, project),
-                )
-                rows = cur.fetchall()
-        if not rows:
-            return []
-        dim = len(query_emb)
-        kept, vecs = [], []
-        for row in rows:
-            v = _json_value(row.get("embedding"), [])
-            if isinstance(v, list) and len(v) == dim:
-                kept.append(row)
-                vecs.append(v)
-        if not kept:
-            return []
-        mat = np.array(vecs, dtype=np.float32)
-        mat = mat / (np.linalg.norm(mat, axis=1, keepdims=True) + 1e-9)
-        q = np.array(query_emb, dtype=np.float32)
-        q = q / (np.linalg.norm(q) + 1e-9)
-        scores = mat @ q
-        order = np.argsort(-scores)[:top_k]
-        return [{"id": kept[i]["id"], "type": kept[i]["type"], "name": kept[i]["name"],
-                 "content": kept[i]["content"], "score": float(scores[i])} for i in order]
+    def _access(self, operation: str, tenant_id: str, **proofs):
+        return normalize_state_access(
+            operation=operation,
+            require_workspace_binding=self._require_workspace_binding,
+            build_edition=self._build_edition,
+            tenant_id=tenant_id or "default",
+            **proofs,
+        )
 
     def add(
         self,
@@ -1173,14 +1878,22 @@ class PgMemoryRepository:
         embedding_version: str = "legacy",
         dedupe_key: str | None = None,
         threat_scan: dict[str, Any] | None = None,
+        authority=None,
     ) -> int:
         if not project:
             raise ValueError("memory.add: project cannot be empty")
+        access = self._access("write", tenant_id, authority=authority)
         now = _now()
         approved_at = now if status == "approved" else None
         expires = expires_at
         if ttl_days is not None and not expires:
             expires = (datetime.now() + timedelta(days=max(0, int(ttl_days)))).isoformat(timespec="seconds")
+        if access.mode == "authority":
+            scope = access.authority
+            if scope.project_id != project:
+                raise workspace_state_error(WORKSPACE_BINDING_MISMATCH)
+            tenant_id = scope.tenant_id
+            profile_key = scope.profile_key
         with self.pool.connection() as con:
             con.autocommit = False
             with con.cursor() as cur:
@@ -1189,9 +1902,10 @@ class PgMemoryRepository:
                     insert into memory(
                       tenant_id,user_id,project,type,name,content,embedding,status,profile_key,sensitivity,confidence,
                       source_run_id,source_message_id,creator_user_id,approved_by,approved_at,expires_at,retention_policy,
-                      provenance_json,embedding_version,dedupe_key,threat_scan_json,created_at,updated_at
+                      provenance_json,embedding_version,dedupe_key,threat_scan_json,created_at,updated_at,
+                      installation_scope_id,workspace_id,agent_instance_id,workspace_version,agent_instance_version
                     )
-                    values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     on conflict(tenant_id,user_id,project,name) do update set
                       type=excluded.type, content=excluded.content, embedding=excluded.embedding, status=excluded.status,
                       profile_key=excluded.profile_key, sensitivity=excluded.sensitivity, confidence=excluded.confidence,
@@ -1210,6 +1924,11 @@ class PgMemoryRepository:
                         creator_user_id or user_id, approved_by, approved_at, expires, retention_policy,
                         psycopg2.extras.Json(provenance or {}), embedding_version, dedupe_key,
                         psycopg2.extras.Json(threat_scan or {}), now, now,
+                        access.authority.installation_scope_id if access.mode == "authority" else None,
+                        access.authority.workspace_id if access.mode == "authority" else None,
+                        access.authority.agent_instance_id if access.mode == "authority" else None,
+                        access.authority.workspace_version if access.mode == "authority" else None,
+                        access.authority.agent_instance_version if access.mode == "authority" else None,
                     ),
                 )
                 row = cur.fetchone()
@@ -1530,12 +2249,35 @@ class PgMemoryRepository:
 
 
 class PgRunEventRepository:
-    def __init__(self, pool: PgConnectionPool | str, *, ensure_schema: bool = True):
-        self.pool = pool if isinstance(pool, PgConnectionPool) else PgConnectionPool(pool)
+    def __init__(
+        self,
+        pool: PgConnectionPool | str,
+        *,
+        ensure_schema: bool = True,
+        require_workspace_binding: bool | None = None,
+    ):
+        self.pool = _coerce_pg_pool(pool)
+        self._require_workspace_binding, self._build_edition = _workspace_binding_mode(
+            require_workspace_binding
+        )
         if ensure_schema:
             self.pool.ensure_schema()
 
+    @property
+    def require_workspace_binding(self) -> bool:
+        return self._require_workspace_binding
+
+    @property
+    def build_edition(self) -> str:
+        return self._build_edition
+
     def append(self, ctx: RunContext, event_type: str, payload: dict | None = None) -> dict:
+        scope_snapshot = _context_scope_or_error(
+            ctx,
+            required=self._require_workspace_binding,
+        )
+        if scope_snapshot is not None:
+            return self._append_v2(ctx, scope_snapshot, event_type, payload)
         tenant_id = ctx.tenant_id or "default"
         payload_json = _json_dumps(payload or {})
         with self.pool.connection() as con:
@@ -1573,7 +2315,78 @@ class PgRunEventRepository:
         out["payload"] = payload or {}
         return out
 
+    def _append_v2(
+        self,
+        ctx: RunContext,
+        scope_snapshot: object,
+        event_type: str,
+        payload: dict | None = None,
+    ) -> dict:
+        scope = _scope_values(scope_snapshot)
+        payload_json = json.dumps(
+            payload or {},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        with self.pool.connection() as con:
+            con.autocommit = False
+            with con.cursor() as cur:
+                cur.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"{scope['tenant_id']}:{ctx.run_id}",))
+                cur.execute(
+                    "select max(seq) as max_seq from run_events where tenant_id=%s and run_id=%s",
+                    (scope["tenant_id"], ctx.run_id),
+                )
+                row = cur.fetchone()
+                seq = (row["max_seq"] or 0) + 1
+                event_id = str(uuid.uuid4())
+                created_at = _now()
+                fields = {
+                    "event_id": event_id,
+                    "installation_scope_id": scope["installation_scope_id"],
+                    "tenant_id": scope["tenant_id"],
+                    "workspace_id": scope["workspace_id"],
+                    "run_id": ctx.run_id,
+                    "seq": seq,
+                    "trace_id": ctx.trace_id,
+                    "request_id": ctx.request_id,
+                    "thread_id": ctx.thread_id,
+                    "user_id": ctx.identity.user_id,
+                    "project": scope["project"],
+                    "profile_key": scope["profile_key"],
+                    "agent_instance_id": scope["agent_instance_id"],
+                    "event_type": event_type,
+                    "payload_json": payload_json,
+                    "created_at": created_at,
+                    "hash_version": RUN_EVENT_HASH_VERSION_V2,
+                }
+                hash_body = canonical_run_event_v2(fields)
+                h = hashlib.sha256(hash_body.encode("utf-8")).hexdigest()
+                self._insert_event_cur(
+                    cur,
+                    fields
+                    | {
+                        "agent_profile": scope["profile_key"],
+                        "workspace_version": _PG_CORE_STATE_WORKSPACE_VERSION_V2,
+                        "agent_instance_version": _PG_CORE_STATE_AGENT_INSTANCE_VERSION_V2,
+                        "hash_body": hash_body,
+                    },
+                    h,
+                )
+            con.commit()
+        out = dict(fields)
+        out["agent_profile"] = scope["profile_key"]
+        out["workspace_version"] = _PG_CORE_STATE_WORKSPACE_VERSION_V2
+        out["agent_instance_version"] = _PG_CORE_STATE_AGENT_INSTANCE_VERSION_V2
+        out["hash_body"] = hash_body
+        out["hash"] = h
+        out["payload"] = payload or {}
+        return out
+
     def insert_event(self, event: dict) -> dict:
+        if event.get("hash_version") == RUN_EVENT_HASH_VERSION_V2:
+            return self._insert_event_v2(event)
         payload_json = event.get("payload_json") or _json_dumps(event.get("payload") or {})
         fields = {
             "event_id": event["event_id"],
@@ -1601,20 +2414,79 @@ class PgRunEventRepository:
         out["payload"] = _json_value(payload_json, {})
         return out
 
+    def _insert_event_v2(self, event: dict) -> dict:
+        fields = {
+            "event_id": event.get("event_id"),
+            "installation_scope_id": event.get("installation_scope_id"),
+            "tenant_id": event.get("tenant_id") or "default",
+            "workspace_id": event.get("workspace_id"),
+            "run_id": event.get("run_id"),
+            "seq": int(event.get("seq") or 0),
+            "trace_id": event.get("trace_id"),
+            "request_id": event.get("request_id"),
+            "thread_id": event.get("thread_id"),
+            "user_id": event.get("user_id"),
+            "project": event.get("project"),
+            "profile_key": event.get("profile_key"),
+            "agent_instance_id": event.get("agent_instance_id"),
+            "event_type": event.get("event_type"),
+            "payload_json": event.get("payload_json")
+            or json.dumps(
+                event.get("payload") or {},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ),
+            "created_at": event.get("created_at"),
+            "hash_version": RUN_EVENT_HASH_VERSION_V2,
+        }
+        hash_body = event.get("hash_body")
+        if type(hash_body) is not str or not hash_body:
+            raise workspace_state_error(WORKSPACE_STATE_INTEGRITY_ERROR)
+        if hash_body != canonical_run_event_v2(fields):
+            raise workspace_state_error(WORKSPACE_STATE_INTEGRITY_ERROR)
+        if event.get("hash") != hash_run_event_v2(fields):
+            raise workspace_state_error(WORKSPACE_STATE_INTEGRITY_ERROR)
+        with self.pool.connection() as con:
+            con.autocommit = False
+            with con.cursor() as cur:
+                self._insert_event_cur(
+                    cur,
+                    fields
+                    | {
+                        "agent_profile": event.get("agent_profile") or event.get("profile_key"),
+                        "workspace_version": event.get("workspace_version"),
+                        "agent_instance_version": event.get("agent_instance_version"),
+                        "hash_body": hash_body,
+                    },
+                    event["hash"],
+                )
+            con.commit()
+        out = dict(event)
+        out["payload"] = _json_value(fields["payload_json"], {})
+        return out
+
     @staticmethod
     def _insert_event_cur(cur, fields: dict, h: str) -> None:
         cur.execute(
             """
             insert into run_events(event_id,tenant_id,run_id,seq,trace_id,request_id,thread_id,
-              user_id,project,agent_profile,event_type,payload_json,created_at,hash)
-            values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+              user_id,project,agent_profile,event_type,payload_json,created_at,hash,
+              installation_scope_id,workspace_id,profile_key,agent_instance_id,
+              workspace_version,agent_instance_version,hash_version,hash_body)
+            values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             """,
             (
                 fields["event_id"], fields["tenant_id"], fields["run_id"], fields["seq"],
                 fields["trace_id"], fields["request_id"], fields["thread_id"], fields["user_id"],
                 fields["project"], fields["agent_profile"], fields["event_type"],
                 psycopg2.extras.Json(_json_value(fields["payload_json"], {})),
-                fields["created_at"], h,
+                fields["created_at"], h, fields.get("installation_scope_id"),
+                fields.get("workspace_id"), fields.get("profile_key"),
+                fields.get("agent_instance_id"), fields.get("workspace_version"),
+                fields.get("agent_instance_version"), fields.get("hash_version"),
+                fields.get("hash_body"),
             ),
         )
 

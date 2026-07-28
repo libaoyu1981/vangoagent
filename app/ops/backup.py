@@ -11,12 +11,27 @@ SCHEMA_VERSION = "p1h-2.backup-restore.v1"
 
 
 def configured_sqlite_paths(cfg: Mapping[str, Any]) -> list[str]:
+    persistence = cfg.get("persistence") or {}
+    workspace_control = persistence.get("workspace_control") or {}
+    dual_write = persistence.get("dual_write") or {}
+    authority_backend = persistence.get("backend") or "sqlite"
+    if bool(dual_write.get("enabled", False)):
+        authority_backend = dual_write.get("primary") or "sqlite"
+    workspace_control_backend = str(
+        workspace_control.get("backend") or authority_backend
+    ).lower()
+    workspace_control_db = None
+    if workspace_control_backend == "sqlite":
+        workspace_control_db = (
+            workspace_control.get("sqlite_db") or "data/community-control.db"
+        )
     paths = [
         (cfg.get("security") or {}).get("audit_db"),
         (cfg.get("sessions") or {}).get("db"),
         (cfg.get("memory") or {}).get("db"),
         ((cfg.get("observability") or {}).get("usage_ledger_db") or "data/usage_ledger.db"),
         ((cfg.get("config_migration") or {}).get("db") or "data/config_versions.db"),
+        workspace_control_db,
     ]
     out: list[str] = []
     for path in paths:
