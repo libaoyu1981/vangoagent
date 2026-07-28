@@ -8,24 +8,77 @@ deployment:
   group_id: community-local
 
 community:
-  available_profile_keys: [biao, crm, erp, mall]
-  enabled_profile_keys: [biao, crm, erp]
+  available_profile_keys: [crm, erp, mall]
+  enabled_profile_keys: [crm, erp, mall]
   max_enabled_agent_profiles: 3
+  max_enabled_agent_instances: 3
+  max_enabled_agents_per_workspace: 3
+  max_workspaces: 1
   poll_seconds: 30
 
-# The following references are intentionally empty placeholders. Choose or
-# implement community-safe sample projects before enabling a concrete profile.
-default_model: ""
-default_embedding: ""
-default_project: ""
+# The sample registry is complete enough for import/startup smoke. Credentials
+# remain external and must be supplied only through the local environment.
+default_model: glm-5.2
+default_embedding: zhipu-embedding-3
+models:
+  - name: glm-5.2
+    use: "vango_harness.models.openai_compat:OpenAICompatModel"
+    base_url: "https://open.bigmodel.cn/api/paas/v4"
+    model: "glm-5.2"
+    api_key: "${GLM_API_KEY}"
+    temperature: 0.6
+embeddings:
+  - name: zhipu-embedding-3
+    use: "vango_harness.embeddings.zhipu:ZhipuEmbeddingModel"
+    base_url: "https://open.bigmodel.cn/api/paas/v4"
+    model: "embedding-3"
+    api_key: "${GLM_API_KEY}"
+default_project: crm
 tools_mode: inproc
+runtime:
+  run_skill_script_enabled: false
 security:
   rbac_model: rbac_model.conf
   rbac_policy: rbac_policy.csv
   audit_db: data/community-audit.db
+persistence:
+  backend: sqlite
+  workspace_control:
+    backend: sqlite
+    sqlite_db: data/community-control.db
+workspace:
+  bootstrap_tenant_id: community-local
 sessions:
   db: data/community-sessions.db
+file_center:
+  db: data/community-files.db
+  storage_dir: data/files
+  worker_enabled: false
+  default_publish_policy: manual
+cors:
+  origins:
+    - http://127.0.0.1:5173
+    - http://localhost:5173
+    - http://127.0.0.1:5999
+    - http://localhost:5999
+automation:
+  db: data/community-automation.db
+  ticker_enabled: false
+  user_tasks:
+    enabled: false
+  policy:
+    global_kill_switch: true
+    scheduler_enabled: false
+    webhook_enabled: false
+    im_enabled: false
+    tenant_project_profile_allowlist_required: true
+    arbitrary_command_allowed: false
+    workflow_engine_open: false
+im:
+  db: data/community-im.db
+  enabled: false
 yudao:
   base_url: http://127.0.0.1:48080
-biao:
-  pg_dsn: ""
+  auth_mode: mock
+  cache_ttl: 60
+  tenant_id: community-local

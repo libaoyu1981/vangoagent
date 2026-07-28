@@ -6,6 +6,7 @@ descriptor; it never receives ``app.licensing`` or an enterprise trust root.
 """
 
 from .runtime import (
+    EDITION_NAME,
     EDITION_STATUS_PATH,
     EDITION_REPAIR_PATHS,
     EditionDeniedError,
@@ -17,6 +18,7 @@ from .runtime import (
 )
 
 __all__ = [
+    "EDITION_NAME",
     "EDITION_STATUS_PATH",
     "EDITION_REPAIR_PATHS",
     "EditionDeniedError",

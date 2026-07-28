@@ -216,7 +216,7 @@ def summary(price_rows, master_rows) -> str:
     tiered = sum(1 for r in price_rows if r["price_l3"] is not None)
     single = sum(1 for r in price_rows if r["price_single"] is not None)
     unpriced = sum(1 for r in price_rows if r["price_l3"] is None and r["price_single"] is None)
-    L = [f"# 项目册治理结果",
+    L = ["# 项目册治理结果",
          f"权威价目录：**{len(price_rows)}** 条 ｜ LIS 项目主数据：**{len(master_rows)}** 条\n",
          "## 价目按 sheet"]
     for k, v in by_sheet.most_common():

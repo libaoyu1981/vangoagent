@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, Iterable, Mapping
 
 from app.gateway.resource_scope import ResourceScope, ScopeContractError
-from app.observability.trace_query import SpanDto, TraceQueryError, assert_no_sensitive_payload
+from app.observability.trace_query import SpanDto, assert_no_sensitive_payload
 from app.persistence.capabilities import RepositoryBackend
 from app.persistence.cursor import CursorCodec
 from app.persistence.list_contract import ListEnvelope, ListRequest

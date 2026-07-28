@@ -1,14 +1,129 @@
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, field_validator
 
+from app.edition.build import PRODUCT_EDITION
 from vango_harness.context import RunContext
 from vango_harness.messages import ToolResult
 from vango_harness.tools.base import ToolMetadata
 
 from .db import YudaoMysqlDB, check_date, md_table, money, number
+
+
+class _YudaoScopeError(Exception):
+    """Private marker for fail-closed Workspace/Tenant scope rejection."""
+
+
+_YUDAO_TENANT_RE = re.compile(r"[1-9][0-9]{0,18}")
+_SIGNED_BIGINT_MAX = (1 << 63) - 1
+
+
+def _require_yudao_tenant(
+    ctx: RunContext,
+    *,
+    expected_project: str,
+    expected_profile: str,
+    require_workspace_binding: bool,
+) -> int:
+    """Resolve a canonical Tenant from the build-fixed runtime authority."""
+
+    def exact_scope_text_matches(supplied: object, expected: object) -> bool:
+        if type(supplied) is not str or type(expected) is not str:
+            return False
+        try:
+            supplied_bytes = supplied.encode("utf-8", errors="strict")
+            expected_bytes = expected.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return False
+        return supplied_bytes == expected_bytes
+
+    try:
+        if require_workspace_binding:
+            scope = ctx.require_workspace_binding(stage="tool_gate")
+        else:
+            scope = ctx.optional_workspace_binding(stage="tool_gate")
+        if scope is not None:
+            if not exact_scope_text_matches(
+                scope.project_id,
+                expected_project,
+            ) or not exact_scope_text_matches(
+                scope.profile_key,
+                expected_profile,
+            ):
+                raise _YudaoScopeError
+            raw_tenant = scope.tenant_id
+        else:
+            if (
+                not exact_scope_text_matches(ctx.project, expected_project)
+                or ctx.tenant_id != ctx.tenant.tenant_id
+                or any(
+                    (
+                        ctx.installation_scope_id,
+                        ctx.workspace_id,
+                        ctx.profile_key,
+                        ctx.agent_instance_id,
+                    )
+                )
+            ):
+                raise _YudaoScopeError
+            raw_tenant = ctx.tenant_id
+        if (
+            type(raw_tenant) is not str
+            or _YUDAO_TENANT_RE.fullmatch(raw_tenant) is None
+        ):
+            raise _YudaoScopeError
+        tenant_id = int(raw_tenant)
+        if tenant_id > _SIGNED_BIGINT_MAX or str(tenant_id) != raw_tenant:
+            raise _YudaoScopeError
+        return tenant_id
+    except _YudaoScopeError:
+        raise
+    except Exception as exc:
+        raise _YudaoScopeError from exc
+
+
+def _yudao_error(
+    *,
+    message: str,
+    error_code: str,
+    retryable: bool,
+) -> ToolResult:
+    return ToolResult(
+        tool_call_id="",
+        content=message,
+        is_error=True,
+        meta={"error_code": error_code, "retryable": retryable},
+    )
+
+
+def _preflight_yudao_arguments(
+    args: dict,
+    *,
+    model_type: type[BaseModel],
+    message: str,
+) -> ToolResult | None:
+    try:
+        model_type.model_validate(args)
+    except Exception:
+        return _yudao_error(
+            message=message,
+            error_code="YUDAO_ARGUMENT_INVALID",
+            retryable=False,
+        )
+    return None
+
+
+def _validate_binding_mode(require_workspace_binding: bool) -> bool:
+    if type(require_workspace_binding) is not bool:
+        raise TypeError("require_workspace_binding must be a bool")
+    if not require_workspace_binding and PRODUCT_EDITION != "enterprise":
+        raise ValueError(
+            "workspace-binding compatibility mode requires an enterprise build"
+        )
+    return require_workspace_binding
 
 
 def _date_clause(col: str, date_from: str | None, date_to: str | None) -> tuple[str, list[str]]:
@@ -49,7 +164,6 @@ class CrmMarketingArgs(_DateArgs):
 
 class CrmMarketingAnalyzeTool:
     name = "crm_marketing_analyze"
-    args_model = CrmMarketingArgs
     metadata = ToolMetadata(
         risk_level="medium",
         data_domains=("yudao.crm", "yudao.crm.demo_seed"),
@@ -70,51 +184,145 @@ class CrmMarketingAnalyzeTool:
             "date_to": {"type": "string", "description": "截止日期 YYYY-MM-DD"},
             "limit": {"type": "integer", "description": "明细/排名返回条数，默认 10，最多 30"},
         },
+        "additionalProperties": False,
     }
 
-    def __init__(self, db: YudaoMysqlDB):
+    def __init__(
+        self,
+        db: YudaoMysqlDB,
+        *,
+        require_workspace_binding: bool = True,
+    ):
         self.db = db
+        self._require_workspace_binding = _validate_binding_mode(
+            require_workspace_binding
+        )
+
+    @property
+    def require_workspace_binding(self) -> bool:
+        return self._require_workspace_binding
+
+    def preflight_validate_arguments(self, args: dict) -> ToolResult | None:
+        return _preflight_yudao_arguments(
+            args,
+            model_type=CrmMarketingArgs,
+            message="CRM 分析请求参数无效。",
+        )
 
     async def invoke(self, args: dict, ctx: RunContext) -> ToolResult:
         try:
+            tenant_id = _require_yudao_tenant(
+                ctx,
+                expected_project="crm",
+                expected_profile="crm",
+                require_workspace_binding=self._require_workspace_binding,
+            )
+        except _YudaoScopeError:
+            return _yudao_error(
+                message="CRM 分析不可用：工作空间绑定校验失败。",
+                error_code="YUDAO_SCOPE_REJECTED",
+                retryable=False,
+            )
+        try:
             a = CrmMarketingArgs.model_validate(args).model_dump()
+        except Exception:
+            return _yudao_error(
+                message="CRM 分析请求参数无效。",
+                error_code="YUDAO_ARGUMENT_INVALID",
+                retryable=False,
+            )
+        try:
             scenario = a.get("scenario") or "funnel"
             if scenario == "customer":
-                content, meta = self._customer(a)
+                content, meta = self._customer(a, tenant_id)
             elif scenario == "receivable":
-                content, meta = self._receivable(a)
+                content, meta = self._receivable(a, tenant_id)
             elif scenario == "followup":
-                content, meta = self._followup(a)
+                content, meta = self._followup(a, tenant_id)
             else:
-                content, meta = self._funnel(a)
+                content, meta = self._funnel(a, tenant_id)
             return ToolResult(tool_call_id="", content=content, meta={"intent": "crm_marketing", **meta})
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult(tool_call_id="", content=f"CRM 分析失败：{type(exc).__name__}: {exc}", is_error=True)
+        except Exception:
+            return _yudao_error(
+                message="CRM 分析暂时不可用，请稍后重试。",
+                error_code="YUDAO_QUERY_FAILED",
+                retryable=True,
+            )
 
-    def _funnel(self, a: dict) -> tuple[str, dict]:
+    def _funnel(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"))
         c1, p1 = _date_clause("create_time", a.get("date_from"), a.get("date_to"))
         c2, p2 = _date_clause("order_date", a.get("date_from"), a.get("date_to"))
         c3, p3 = _date_clause("return_time", a.get("date_from"), a.get("date_to"))
         rows = [
-            ("线索", self.db.scalar(f"select count(*) from crm_clue where deleted=b'0' and tenant_id=1{c1}", p1)),
-            ("已转客户线索", self.db.scalar(f"select count(*) from crm_clue where deleted=b'0' and tenant_id=1 and transform_status=b'1'{c1}", p1)),
-            ("客户", self.db.scalar(f"select count(*) from crm_customer where deleted=b'0' and tenant_id=1{c1}", p1)),
-            ("成交客户", self.db.scalar(f"select count(*) from crm_customer where deleted=b'0' and tenant_id=1 and deal_status=b'1'{c1}", p1)),
-            ("商机", self.db.scalar(f"select count(*) from crm_business where deleted=b'0' and tenant_id=1{c1}", p1)),
-            ("合同", self.db.scalar(f"select count(*) from crm_contract where deleted=b'0' and tenant_id=1{c2}", p2)),
-            ("回款", self.db.scalar(f"select count(*) from crm_receivable where deleted=b'0' and tenant_id=1{c3}", p3)),
+            (
+                "线索",
+                self.db.scalar(
+                    f"select count(*) from crm_clue where deleted=b'0' and tenant_id=%s{c1}",
+                    (tenant_id, *p1),
+                ),
+            ),
+            (
+                "已转客户线索",
+                self.db.scalar(
+                    f"select count(*) from crm_clue where deleted=b'0' and tenant_id=%s and transform_status=b'1'{c1}",
+                    (tenant_id, *p1),
+                ),
+            ),
+            (
+                "客户",
+                self.db.scalar(
+                    f"select count(*) from crm_customer where deleted=b'0' and tenant_id=%s{c1}",
+                    (tenant_id, *p1),
+                ),
+            ),
+            (
+                "成交客户",
+                self.db.scalar(
+                    f"select count(*) from crm_customer where deleted=b'0' and tenant_id=%s and deal_status=b'1'{c1}",
+                    (tenant_id, *p1),
+                ),
+            ),
+            (
+                "商机",
+                self.db.scalar(
+                    f"select count(*) from crm_business where deleted=b'0' and tenant_id=%s{c1}",
+                    (tenant_id, *p1),
+                ),
+            ),
+            (
+                "合同",
+                self.db.scalar(
+                    f"select count(*) from crm_contract where deleted=b'0' and tenant_id=%s{c2}",
+                    (tenant_id, *p2),
+                ),
+            ),
+            (
+                "回款",
+                self.db.scalar(
+                    f"select count(*) from crm_receivable where deleted=b'0' and tenant_id=%s{c3}",
+                    (tenant_id, *p3),
+                ),
+            ),
         ]
-        contract_amount = self.db.scalar(f"select coalesce(sum(total_price),0) from crm_contract where deleted=b'0' and tenant_id=1{c2}", p2)
-        receivable_amount = self.db.scalar(f"select coalesce(sum(price),0) from crm_receivable where deleted=b'0' and tenant_id=1{c3}", p3)
+        contract_amount = self.db.scalar(
+            f"select coalesce(sum(total_price),0) from crm_contract where deleted=b'0' and tenant_id=%s{c2}",
+            (tenant_id, *p2),
+        )
+        receivable_amount = self.db.scalar(
+            f"select coalesce(sum(price),0) from crm_receivable where deleted=b'0' and tenant_id=%s{c3}",
+            (tenant_id, *p3),
+        )
         top = self.db.query(
             f"""
             select c.name, count(ct.id) contract_count, coalesce(sum(ct.total_price),0) amount
-            from crm_contract ct join crm_customer c on c.id=ct.customer_id
-            where ct.deleted=b'0' and ct.tenant_id=1{c2}
+            from crm_contract ct
+            join crm_customer c
+              on c.id=ct.customer_id and c.tenant_id=ct.tenant_id
+            where ct.deleted=b'0' and ct.tenant_id=%s{c2.replace("order_date", "ct.order_date")}
             group by c.id,c.name order by amount desc limit %s
             """,
-            [*p2, lim],
+            (tenant_id, *p2, lim),
         )
         lines = [
             "### 客户营销漏斗",
@@ -127,37 +335,49 @@ class CrmMarketingAnalyzeTool:
             "#### 合同金额 Top 客户",
             md_table(["客户", "合同数", "合同金额(元)"], [(r["name"], r["contract_count"], money(r["amount"])) for r in top], limit=lim),
             "",
-            "口径：线索/客户/商机按创建时间，合同按签单日期，回款按回款时间；仅统计未删除、tenant=1 数据。",
+            "口径：线索/客户/商机按创建时间，合同按签单日期，回款按回款时间；仅统计当前工作空间绑定租户内的未删除数据。",
         ]
         return "\n".join(lines), {"scenario": "funnel", "top_rows": top}
 
-    def _customer(self, a: dict) -> tuple[str, dict]:
+    def _customer(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"))
         c, p = _date_clause("create_time", a.get("date_from"), a.get("date_to"))
         level = self.db.query(
-            f"select coalesce(level,-1) k,count(*) n from crm_customer where deleted=b'0' and tenant_id=1{c} group by k order by n desc limit %s",
-            [*p, lim],
+            f"select coalesce(level,-1) k,count(*) n from crm_customer where deleted=b'0' and tenant_id=%s{c} group by k order by n desc limit %s",
+            (tenant_id, *p, lim),
         )
         source = self.db.query(
-            f"select coalesce(source,-1) k,count(*) n from crm_customer where deleted=b'0' and tenant_id=1{c} group by k order by n desc limit %s",
-            [*p, lim],
+            f"select coalesce(source,-1) k,count(*) n from crm_customer where deleted=b'0' and tenant_id=%s{c} group by k order by n desc limit %s",
+            (tenant_id, *p, lim),
         )
         industry = self.db.query(
-            f"select coalesce(industry_id,-1) k,count(*) n from crm_customer where deleted=b'0' and tenant_id=1{c} group by k order by n desc limit %s",
-            [*p, lim],
+            f"select coalesce(industry_id,-1) k,count(*) n from crm_customer where deleted=b'0' and tenant_id=%s{c} group by k order by n desc limit %s",
+            (tenant_id, *p, lim),
         )
         focus = self.db.query(
             f"""
-            select cu.name, cu.level, cu.industry_id, coalesce(sum(ct.total_price),0) amount,
-                   count(distinct b.id) business_count, count(distinct ct.id) contract_count
+            select cu.name, cu.level, cu.industry_id,
+                   coalesce(ct.amount,0) amount,
+                   coalesce(b.business_count,0) business_count,
+                   coalesce(ct.contract_count,0) contract_count
             from crm_customer cu
-            left join crm_business b on b.customer_id=cu.id and b.deleted=b'0'
-            left join crm_contract ct on ct.customer_id=cu.id and ct.deleted=b'0'
-            where cu.deleted=b'0' and cu.tenant_id=1{c}
-            group by cu.id,cu.name,cu.level,cu.industry_id
+            left join (
+                select tenant_id,customer_id,count(*) business_count
+                from crm_business
+                where deleted=b'0'
+                group by tenant_id,customer_id
+            ) b on b.customer_id=cu.id and b.tenant_id=cu.tenant_id
+            left join (
+                select tenant_id,customer_id,count(*) contract_count,
+                       coalesce(sum(total_price),0) amount
+                from crm_contract
+                where deleted=b'0'
+                group by tenant_id,customer_id
+            ) ct on ct.customer_id=cu.id and ct.tenant_id=cu.tenant_id
+            where cu.deleted=b'0' and cu.tenant_id=%s{c.replace("create_time", "cu.create_time")}
             order by amount desc, business_count desc limit %s
             """,
-            [*p, lim],
+            (tenant_id, *p, lim),
         )
         lines = [
             "### 客户画像与分层",
@@ -177,25 +397,27 @@ class CrmMarketingAnalyzeTool:
         ]
         return "\n".join(lines), {"scenario": "customer", "rows": {"level": level, "source": source, "industry": industry, "focus": focus}}
 
-    def _receivable(self, a: dict) -> tuple[str, dict]:
+    def _receivable(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"), default=12)
         c, p = _date_clause("return_time", a.get("date_from"), a.get("date_to"))
         monthly = self.db.query(
             f"""
             select date_format(return_time,'%%Y-%%m') month, count(*) n, coalesce(sum(price),0) amount
-            from crm_receivable where deleted=b'0' and tenant_id=1 and return_time is not null{c}
+            from crm_receivable where deleted=b'0' and tenant_id=%s and return_time is not null{c}
             group by month order by month desc limit %s
             """,
-            [*p, lim],
+            (tenant_id, *p, lim),
         )
         customers = self.db.query(
             f"""
             select c.name, count(r.id) n, coalesce(sum(r.price),0) amount
-            from crm_receivable r join crm_customer c on c.id=r.customer_id
-            where r.deleted=b'0' and r.tenant_id=1{c}
+            from crm_receivable r
+            join crm_customer c
+              on c.id=r.customer_id and c.tenant_id=r.tenant_id
+            where r.deleted=b'0' and r.tenant_id=%s{c.replace("return_time", "r.return_time")}
             group by c.id,c.name order by amount desc limit %s
             """,
-            [*p, lim],
+            (tenant_id, *p, lim),
         )
         total = sum(float(r["amount"] or 0) for r in monthly)
         lines = [
@@ -213,26 +435,28 @@ class CrmMarketingAnalyzeTool:
         ]
         return "\n".join(lines), {"scenario": "receivable", "monthly": monthly, "customers": customers}
 
-    def _followup(self, a: dict) -> tuple[str, dict]:
+    def _followup(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"), default=12)
         c, p = _date_clause("create_time", a.get("date_from"), a.get("date_to"))
         monthly = self.db.query(
             f"""
             select date_format(create_time,'%%Y-%%m') month, count(*) n
-            from crm_follow_up_record where deleted=b'0' and tenant_id=1{c}
+            from crm_follow_up_record where deleted=b'0' and tenant_id=%s{c}
             group by month order by month desc limit %s
             """,
-            [*p, lim],
+            (tenant_id, *p, lim),
         )
         by_type = self.db.query(
-            f"select coalesce(type,-1) type,count(*) n from crm_follow_up_record where deleted=b'0' and tenant_id=1{c} group by type order by n desc limit %s",
-            [*p, lim],
+            f"select coalesce(type,-1) type,count(*) n from crm_follow_up_record where deleted=b'0' and tenant_id=%s{c} group by type order by n desc limit %s",
+            (tenant_id, *p, lim),
         )
         overdue = self.db.scalar(
-            "select count(*) from crm_customer where deleted=b'0' and tenant_id=1 and contact_next_time < now() and deal_status=b'0'"
+            "select count(*) from crm_customer where deleted=b'0' and tenant_id=%s and contact_next_time < now() and deal_status=b'0'",
+            (tenant_id,),
         )
         next7 = self.db.scalar(
-            "select count(*) from crm_customer where deleted=b'0' and tenant_id=1 and contact_next_time between now() and date_add(now(), interval 7 day)"
+            "select count(*) from crm_customer where deleted=b'0' and tenant_id=%s and contact_next_time between now() and date_add(now(), interval 7 day)",
+            (tenant_id,),
         )
         lines = [
             "### 客户跟进活跃度",
@@ -256,7 +480,6 @@ class ErpResourceArgs(_DateArgs):
 
 class ErpResourceAnalyzeTool:
     name = "erp_resource_analyze"
-    args_model = ErpResourceArgs
     metadata = ToolMetadata(
         risk_level="medium",
         data_domains=("yudao.erp", "yudao.erp.demo_seed"),
@@ -276,46 +499,92 @@ class ErpResourceAnalyzeTool:
             "date_to": {"type": "string"},
             "limit": {"type": "integer"},
         },
+        "additionalProperties": False,
     }
 
-    def __init__(self, db: YudaoMysqlDB):
+    def __init__(
+        self,
+        db: YudaoMysqlDB,
+        *,
+        require_workspace_binding: bool = True,
+    ):
         self.db = db
+        self._require_workspace_binding = _validate_binding_mode(
+            require_workspace_binding
+        )
+
+    @property
+    def require_workspace_binding(self) -> bool:
+        return self._require_workspace_binding
+
+    def preflight_validate_arguments(self, args: dict) -> ToolResult | None:
+        return _preflight_yudao_arguments(
+            args,
+            model_type=ErpResourceArgs,
+            message="ERP 分析请求参数无效。",
+        )
 
     async def invoke(self, args: dict, ctx: RunContext) -> ToolResult:
         try:
+            tenant_id = _require_yudao_tenant(
+                ctx,
+                expected_project="erp",
+                expected_profile="erp",
+                require_workspace_binding=self._require_workspace_binding,
+            )
+        except _YudaoScopeError:
+            return _yudao_error(
+                message="ERP 分析不可用：工作空间绑定校验失败。",
+                error_code="YUDAO_SCOPE_REJECTED",
+                retryable=False,
+            )
+        try:
             a = ErpResourceArgs.model_validate(args).model_dump()
+        except Exception:
+            return _yudao_error(
+                message="ERP 分析请求参数无效。",
+                error_code="YUDAO_ARGUMENT_INVALID",
+                retryable=False,
+            )
+        try:
             scenario = a.get("scenario") or "sales"
             if scenario == "purchase":
-                content, meta = self._purchase(a)
+                content, meta = self._purchase(a, tenant_id)
             elif scenario == "inventory":
-                content, meta = self._inventory(a)
+                content, meta = self._inventory(a, tenant_id)
             elif scenario == "partner":
-                content, meta = self._partner(a)
+                content, meta = self._partner(a, tenant_id)
             else:
-                content, meta = self._sales(a)
+                content, meta = self._sales(a, tenant_id)
             return ToolResult(tool_call_id="", content=content, meta={"intent": "erp_resource", **meta})
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult(tool_call_id="", content=f"ERP 分析失败：{type(exc).__name__}: {exc}", is_error=True)
+        except Exception:
+            return _yudao_error(
+                message="ERP 分析暂时不可用，请稍后重试。",
+                error_code="YUDAO_QUERY_FAILED",
+                retryable=True,
+            )
 
-    def _sales(self, a: dict) -> tuple[str, dict]:
+    def _sales(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"), default=12)
         c, p = _date_clause("out_time", a.get("date_from"), a.get("date_to"))
         monthly = self.db.query(
             f"""
             select date_format(out_time,'%%Y-%%m') month, count(*) n, coalesce(sum(total_count),0) qty, coalesce(sum(total_price),0) amount
-            from erp_sale_out where deleted=b'0' and tenant_id=1 and out_time is not null{c}
+            from erp_sale_out where deleted=b'0' and tenant_id=%s and out_time is not null{c}
             group by month order by month desc limit %s
             """,
-            [*p, lim],
+            (tenant_id, *p, lim),
         )
         customers = self.db.query(
             f"""
             select c.name, count(o.id) n, coalesce(sum(o.total_count),0) qty, coalesce(sum(o.total_price),0) amount
-            from erp_sale_out o join erp_customer c on c.id=o.customer_id
-            where o.deleted=b'0' and o.tenant_id=1{c}
+            from erp_sale_out o
+            join erp_customer c
+              on c.id=o.customer_id and c.tenant_id=o.tenant_id
+            where o.deleted=b'0' and o.tenant_id=%s{c.replace("out_time", "o.out_time")}
             group by c.id,c.name order by amount desc limit %s
             """,
-            [*p, lim],
+            (tenant_id, *p, lim),
         )
         lines = [
             "### ERP 销售出库分析",
@@ -332,25 +601,27 @@ class ErpResourceAnalyzeTool:
         ]
         return "\n".join(lines), {"scenario": "sales", "monthly": monthly, "customers": customers}
 
-    def _purchase(self, a: dict) -> tuple[str, dict]:
+    def _purchase(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"), default=12)
         c, p = _date_clause("in_time", a.get("date_from"), a.get("date_to"))
         monthly = self.db.query(
             f"""
             select date_format(in_time,'%%Y-%%m') month, count(*) n, coalesce(sum(total_count),0) qty, coalesce(sum(total_price),0) amount
-            from erp_purchase_in where deleted=b'0' and tenant_id=1 and in_time is not null{c}
+            from erp_purchase_in where deleted=b'0' and tenant_id=%s and in_time is not null{c}
             group by month order by month desc limit %s
             """,
-            [*p, lim],
+            (tenant_id, *p, lim),
         )
         suppliers = self.db.query(
             f"""
             select s.name, count(i.id) n, coalesce(sum(i.total_count),0) qty, coalesce(sum(i.total_price),0) amount
-            from erp_purchase_in i join erp_supplier s on s.id=i.supplier_id
-            where i.deleted=b'0' and i.tenant_id=1{c}
+            from erp_purchase_in i
+            join erp_supplier s
+              on s.id=i.supplier_id and s.tenant_id=i.tenant_id
+            where i.deleted=b'0' and i.tenant_id=%s{c.replace("in_time", "i.in_time")}
             group by s.id,s.name order by amount desc limit %s
             """,
-            [*p, lim],
+            (tenant_id, *p, lim),
         )
         lines = [
             "### ERP 采购入库分析",
@@ -367,29 +638,34 @@ class ErpResourceAnalyzeTool:
         ]
         return "\n".join(lines), {"scenario": "purchase", "monthly": monthly, "suppliers": suppliers}
 
-    def _inventory(self, a: dict) -> tuple[str, dict]:
+    def _inventory(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"))
         stock = self.db.query(
             """
             select p.name, sum(s.count) qty, max(p.purchase_price) purchase_price,
                    sum(s.count * p.purchase_price) stock_value, max(p.sale_price) sale_price
-            from erp_stock s join erp_product p on p.id=s.product_id
-            where s.deleted=b'0' and s.tenant_id=1 and p.deleted=b'0'
+            from erp_stock s
+            join erp_product p
+              on p.id=s.product_id and p.tenant_id=s.tenant_id
+            where s.deleted=b'0' and s.tenant_id=%s and p.deleted=b'0'
             group by p.id,p.name order by stock_value desc limit %s
             """,
-            [lim],
+            (tenant_id, lim),
         )
         low = self.db.query(
             """
             select p.name, sum(s.count) qty, max(p.purchase_price) purchase_price
-            from erp_stock s join erp_product p on p.id=s.product_id
-            where s.deleted=b'0' and s.tenant_id=1 and p.deleted=b'0'
+            from erp_stock s
+            join erp_product p
+              on p.id=s.product_id and p.tenant_id=s.tenant_id
+            where s.deleted=b'0' and s.tenant_id=%s and p.deleted=b'0'
             group by p.id,p.name having qty <= 50 order by qty asc limit %s
             """,
-            [lim],
+            (tenant_id, lim),
         )
         total_value = self.db.scalar(
-            "select coalesce(sum(s.count * p.purchase_price),0) from erp_stock s join erp_product p on p.id=s.product_id where s.deleted=b'0' and s.tenant_id=1 and p.deleted=b'0'"
+            "select coalesce(sum(s.count * p.purchase_price),0) from erp_stock s join erp_product p on p.id=s.product_id and p.tenant_id=s.tenant_id where s.deleted=b'0' and s.tenant_id=%s and p.deleted=b'0'",
+            (tenant_id,),
         )
         lines = [
             "### ERP 库存与存货价值",
@@ -405,18 +681,30 @@ class ErpResourceAnalyzeTool:
         ]
         return "\n".join(lines), {"scenario": "inventory", "stock": stock, "low": low}
 
-    def _partner(self, a: dict) -> tuple[str, dict]:
+    def _partner(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"))
         suppliers = self.db.query(
-            "select name, contact, mobile, tax_percent, status from erp_supplier where deleted=b'0' and tenant_id=1 order by sort asc,id desc limit %s",
-            [lim],
+            "select name, contact, mobile, tax_percent, status from erp_supplier where deleted=b'0' and tenant_id=%s order by sort asc,id desc limit %s",
+            (tenant_id, lim),
         )
         customers = self.db.query(
-            "select name, contact, mobile, tax_percent, status from erp_customer where deleted=b'0' and tenant_id=1 order by sort asc,id desc limit %s",
-            [lim],
+            "select name, contact, mobile, tax_percent, status from erp_customer where deleted=b'0' and tenant_id=%s order by sort asc,id desc limit %s",
+            (tenant_id, lim),
         )
-        supplier_count = self.db.scalar("select count(*) from erp_supplier where deleted=b'0' and tenant_id=1") or 0
-        customer_count = self.db.scalar("select count(*) from erp_customer where deleted=b'0' and tenant_id=1") or 0
+        supplier_count = (
+            self.db.scalar(
+                "select count(*) from erp_supplier where deleted=b'0' and tenant_id=%s",
+                (tenant_id,),
+            )
+            or 0
+        )
+        customer_count = (
+            self.db.scalar(
+                "select count(*) from erp_customer where deleted=b'0' and tenant_id=%s",
+                (tenant_id,),
+            )
+            or 0
+        )
         lines = [
             "### ERP 往来伙伴主数据",
             f"- 供应商总数：{supplier_count}",
@@ -439,7 +727,6 @@ class MallOperationArgs(_DateArgs):
 
 class MallOperationAnalyzeTool:
     name = "mall_operation_analyze"
-    args_model = MallOperationArgs
     metadata = ToolMetadata(
         risk_level="medium",
         data_domains=("yudao.mall", "yudao.mall.demo_seed"),
@@ -459,53 +746,99 @@ class MallOperationAnalyzeTool:
             "date_to": {"type": "string"},
             "limit": {"type": "integer"},
         },
+        "additionalProperties": False,
     }
 
-    def __init__(self, db: YudaoMysqlDB):
+    def __init__(
+        self,
+        db: YudaoMysqlDB,
+        *,
+        require_workspace_binding: bool = True,
+    ):
         self.db = db
+        self._require_workspace_binding = _validate_binding_mode(
+            require_workspace_binding
+        )
+
+    @property
+    def require_workspace_binding(self) -> bool:
+        return self._require_workspace_binding
+
+    def preflight_validate_arguments(self, args: dict) -> ToolResult | None:
+        return _preflight_yudao_arguments(
+            args,
+            model_type=MallOperationArgs,
+            message="商城分析请求参数无效。",
+        )
 
     async def invoke(self, args: dict, ctx: RunContext) -> ToolResult:
         try:
+            tenant_id = _require_yudao_tenant(
+                ctx,
+                expected_project="mall",
+                expected_profile="mall",
+                require_workspace_binding=self._require_workspace_binding,
+            )
+        except _YudaoScopeError:
+            return _yudao_error(
+                message="商城分析不可用：工作空间绑定校验失败。",
+                error_code="YUDAO_SCOPE_REJECTED",
+                retryable=False,
+            )
+        try:
             a = MallOperationArgs.model_validate(args).model_dump()
+        except Exception:
+            return _yudao_error(
+                message="商城分析请求参数无效。",
+                error_code="YUDAO_ARGUMENT_INVALID",
+                retryable=False,
+            )
+        try:
             scenario = a.get("scenario") or "sales"
             if scenario == "product":
-                content, meta = self._product(a)
+                content, meta = self._product(a, tenant_id)
             elif scenario == "member":
-                content, meta = self._member(a)
+                content, meta = self._member(a, tenant_id)
             elif scenario == "aftersale":
-                content, meta = self._aftersale(a)
+                content, meta = self._aftersale(a, tenant_id)
             elif scenario == "traffic":
-                content, meta = self._traffic(a)
+                content, meta = self._traffic(a, tenant_id)
             else:
-                content, meta = self._sales(a)
+                content, meta = self._sales(a, tenant_id)
             return ToolResult(tool_call_id="", content=content, meta={"intent": "mall_operation", **meta})
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult(tool_call_id="", content=f"商城分析失败：{type(exc).__name__}: {exc}", is_error=True)
+        except Exception:
+            return _yudao_error(
+                message="商城分析暂时不可用，请稍后重试。",
+                error_code="YUDAO_QUERY_FAILED",
+                retryable=True,
+            )
 
-    def _sales(self, a: dict) -> tuple[str, dict]:
+    def _sales(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"), default=12)
         c, p = _date_clause("create_time", a.get("date_from"), a.get("date_to"))
         monthly = self.db.query(
             f"""
             select date_format(create_time,'%%Y-%%m') month, count(*) orders, coalesce(sum(pay_price),0) gmv,
                    coalesce(sum(refund_price),0) refund
-            from trade_order where deleted=b'0' and tenant_id=1{c}
+            from trade_order where deleted=b'0' and tenant_id=%s{c}
             group by month order by month desc limit %s
             """,
-            [*p, lim],
+            (tenant_id, *p, lim),
         )
         status = self.db.query(
-            f"select status,count(*) n,coalesce(sum(pay_price),0) gmv from trade_order where deleted=b'0' and tenant_id=1{c} group by status order by n desc limit %s",
-            [*p, lim],
+            f"select status,count(*) n,coalesce(sum(pay_price),0) gmv from trade_order where deleted=b'0' and tenant_id=%s{c} group by status order by n desc limit %s",
+            (tenant_id, *p, lim),
         )
         top = self.db.query(
             f"""
             select i.spu_name, sum(i.count) qty, coalesce(sum(i.pay_price),0) amount
-            from trade_order_item i join trade_order o on o.id=i.order_id
-            where i.deleted=b'0' and i.tenant_id=1 and o.deleted=b'0'{c.replace('create_time', 'o.create_time')}
+            from trade_order_item i
+            join trade_order o
+              on o.id=i.order_id and o.tenant_id=i.tenant_id
+            where i.deleted=b'0' and i.tenant_id=%s and o.deleted=b'0'{c.replace("create_time", "o.create_time")}
             group by i.spu_id,i.spu_name order by amount desc limit %s
             """,
-            [*p, lim],
+            (tenant_id, *p, lim),
         )
         lines = [
             "### 电商交易运营分析",
@@ -526,30 +859,45 @@ class MallOperationAnalyzeTool:
         ]
         return "\n".join(lines), {"scenario": "sales", "monthly": monthly, "status": status, "top": top}
 
-    def _product(self, a: dict) -> tuple[str, dict]:
+    def _product(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"))
         status = self.db.query(
-            "select status,count(*) n,coalesce(sum(stock),0) stock,coalesce(sum(sales_count),0) sales from product_spu where deleted=b'0' and tenant_id=1 group by status order by n desc"
+            "select status,count(*) n,coalesce(sum(stock),0) stock,coalesce(sum(sales_count),0) sales from product_spu where deleted=b'0' and tenant_id=%s group by status order by n desc",
+            (tenant_id,),
         )
         top_stock = self.db.query(
             """
             select name, price, stock, sales_count, browse_count
-            from product_spu where deleted=b'0' and tenant_id=1
+            from product_spu where deleted=b'0' and tenant_id=%s
             order by stock desc limit %s
             """,
-            [lim],
+            (tenant_id, lim),
         )
         sku_stock = self.db.query(
             """
             select p.name, sum(s.stock) stock, min(s.price) min_price, max(s.price) max_price, sum(s.sales_count) sales
-            from product_sku s join product_spu p on p.id=s.spu_id
-            where s.deleted=b'0' and s.tenant_id=1 and p.deleted=b'0'
+            from product_sku s
+            join product_spu p
+              on p.id=s.spu_id and p.tenant_id=s.tenant_id
+            where s.deleted=b'0' and s.tenant_id=%s and p.deleted=b'0'
             group by p.id,p.name order by stock desc limit %s
             """,
-            [lim],
+            (tenant_id, lim),
         )
-        spu_count = self.db.scalar("select count(*) from product_spu where deleted=b'0' and tenant_id=1") or 0
-        sku_count = self.db.scalar("select count(*) from product_sku where deleted=b'0' and tenant_id=1") or 0
+        spu_count = (
+            self.db.scalar(
+                "select count(*) from product_spu where deleted=b'0' and tenant_id=%s",
+                (tenant_id,),
+            )
+            or 0
+        )
+        sku_count = (
+            self.db.scalar(
+                "select count(*) from product_sku where deleted=b'0' and tenant_id=%s",
+                (tenant_id,),
+            )
+            or 0
+        )
         lines = [
             "### 商品与库存运营",
             f"- 商品 SPU：{spu_count}",
@@ -568,18 +916,24 @@ class MallOperationAnalyzeTool:
         ]
         return "\n".join(lines), {"scenario": "product", "status": status, "top_stock": top_stock, "sku_stock": sku_stock}
 
-    def _member(self, a: dict) -> tuple[str, dict]:
+    def _member(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"), default=12)
         c, p = _date_clause("create_time", a.get("date_from"), a.get("date_to"))
         monthly = self.db.query(
-            f"select date_format(create_time,'%%Y-%%m') month,count(*) n from member_user where deleted=b'0' and tenant_id=1{c} group by month order by month desc limit %s",
-            [*p, lim],
+            f"select date_format(create_time,'%%Y-%%m') month,count(*) n from member_user where deleted=b'0' and tenant_id=%s{c} group by month order by month desc limit %s",
+            (tenant_id, *p, lim),
         )
         level = self.db.query(
-            f"select coalesce(level_id,0) level_id,count(*) n,coalesce(avg(point),0) avg_point,coalesce(avg(experience),0) avg_exp from member_user where deleted=b'0' and tenant_id=1{c} group by level_id order by n desc limit %s",
-            [*p, lim],
+            f"select coalesce(level_id,0) level_id,count(*) n,coalesce(avg(point),0) avg_point,coalesce(avg(experience),0) avg_exp from member_user where deleted=b'0' and tenant_id=%s{c} group by level_id order by n desc limit %s",
+            (tenant_id, *p, lim),
         )
-        member_count = self.db.scalar("select count(*) from member_user where deleted=b'0' and tenant_id=1") or 0
+        member_count = (
+            self.db.scalar(
+                "select count(*) from member_user where deleted=b'0' and tenant_id=%s",
+                (tenant_id,),
+            )
+            or 0
+        )
         lines = [
             "### 会员增长与分层",
             f"- 会员总数：{member_count}",
@@ -594,16 +948,16 @@ class MallOperationAnalyzeTool:
         ]
         return "\n".join(lines), {"scenario": "member", "monthly": monthly, "level": level}
 
-    def _aftersale(self, a: dict) -> tuple[str, dict]:
+    def _aftersale(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"), default=12)
         c, p = _date_clause("create_time", a.get("date_from"), a.get("date_to"))
         status = self.db.query(
-            f"select status,count(*) n,coalesce(sum(refund_price),0) amount from trade_after_sale where deleted=b'0' and tenant_id=1{c} group by status order by n desc limit %s",
-            [*p, lim],
+            f"select status,count(*) n,coalesce(sum(refund_price),0) amount from trade_after_sale where deleted=b'0' and tenant_id=%s{c} group by status order by n desc limit %s",
+            (tenant_id, *p, lim),
         )
         products = self.db.query(
-            f"select spu_name,count(*) n,coalesce(sum(refund_price),0) amount from trade_after_sale where deleted=b'0' and tenant_id=1{c} group by spu_id,spu_name order by amount desc limit %s",
-            [*p, lim],
+            f"select spu_name,count(*) n,coalesce(sum(refund_price),0) amount from trade_after_sale where deleted=b'0' and tenant_id=%s{c} group by spu_id,spu_name order by amount desc limit %s",
+            (tenant_id, *p, lim),
         )
         lines = [
             "### 售后与退款分析",
@@ -620,38 +974,62 @@ class MallOperationAnalyzeTool:
         ]
         return "\n".join(lines), {"scenario": "aftersale", "status": status, "products": products}
 
-    def _traffic(self, a: dict) -> tuple[str, dict]:
+    def _traffic(self, a: dict, tenant_id: int) -> tuple[str, dict]:
         lim = _safe_limit(a.get("limit"))
         browse = self.db.query(
             """
             select p.name, count(h.id) browse_count
-            from product_browse_history h join product_spu p on p.id=h.spu_id
-            where h.deleted=b'0' and h.tenant_id=1 and p.deleted=b'0'
+            from product_browse_history h
+            join product_spu p
+              on p.id=h.spu_id and p.tenant_id=h.tenant_id
+            where h.deleted=b'0' and h.tenant_id=%s and p.deleted=b'0'
             group by p.id,p.name order by browse_count desc limit %s
             """,
-            [lim],
+            (tenant_id, lim),
         )
         fav = self.db.query(
             """
             select p.name, count(f.id) favorite_count
-            from product_favorite f join product_spu p on p.id=f.spu_id
-            where f.deleted=b'0' and f.tenant_id=1 and p.deleted=b'0'
+            from product_favorite f
+            join product_spu p
+              on p.id=f.spu_id and p.tenant_id=f.tenant_id
+            where f.deleted=b'0' and f.tenant_id=%s and p.deleted=b'0'
             group by p.id,p.name order by favorite_count desc limit %s
             """,
-            [lim],
+            (tenant_id, lim),
         )
         carts = self.db.query(
             """
             select p.name, sum(c.count) cart_count
-            from trade_cart c join product_spu p on p.id=c.spu_id
-            where c.deleted=b'0' and c.tenant_id=1 and p.deleted=b'0'
+            from trade_cart c
+            join product_spu p
+              on p.id=c.spu_id and p.tenant_id=c.tenant_id
+            where c.deleted=b'0' and c.tenant_id=%s and p.deleted=b'0'
             group by p.id,p.name order by cart_count desc limit %s
             """,
-            [lim],
+            (tenant_id, lim),
         )
-        browse_count = self.db.scalar("select count(*) from product_browse_history where deleted=b'0' and tenant_id=1") or 0
-        favorite_count = self.db.scalar("select count(*) from product_favorite where deleted=b'0' and tenant_id=1") or 0
-        cart_count = self.db.scalar("select count(*) from trade_cart where deleted=b'0' and tenant_id=1") or 0
+        browse_count = (
+            self.db.scalar(
+                "select count(*) from product_browse_history where deleted=b'0' and tenant_id=%s",
+                (tenant_id,),
+            )
+            or 0
+        )
+        favorite_count = (
+            self.db.scalar(
+                "select count(*) from product_favorite where deleted=b'0' and tenant_id=%s",
+                (tenant_id,),
+            )
+            or 0
+        )
+        cart_count = (
+            self.db.scalar(
+                "select count(*) from trade_cart where deleted=b'0' and tenant_id=%s",
+                (tenant_id,),
+            )
+            or 0
+        )
         lines = [
             "### 流量、收藏与加购分析",
             f"- 浏览记录：{browse_count}",

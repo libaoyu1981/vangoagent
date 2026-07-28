@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from .usage_fact import QuarantineReason, QuarantineRecord, SourceIdentity, UsageFact
+from .usage_fact import QuarantineReason, QuarantineRecord, UsageFact
 
 
 class IngestStatus(StrEnum):

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
-import os
 import sqlite3
 import time
 from hashlib import sha256

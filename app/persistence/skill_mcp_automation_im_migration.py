@@ -8,7 +8,7 @@ including write_amplification but performs no real dual-write.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping
+from typing import Iterable, Mapping
 
 from app.persistence.control_object_migration import (
     DualReadWriteMetrics,

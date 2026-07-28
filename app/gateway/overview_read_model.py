@@ -6,9 +6,9 @@ from enum import StrEnum
 from typing import Any, Mapping
 
 from app.observability.overview_read_model import (
-    GET_INGEST_COUNT,
-    EVENT_SCAN_COUNT,
-    OVERVIEW_CONTRACT_VERSION,
+    GET_INGEST_COUNT,  # noqa: F401 - re-exported gateway contract
+    EVENT_SCAN_COUNT,  # noqa: F401 - re-exported gateway contract
+    OVERVIEW_CONTRACT_VERSION,  # noqa: F401 - re-exported gateway contract
     OverviewKind,
     OverviewMetric,
     OverviewResourceScope,

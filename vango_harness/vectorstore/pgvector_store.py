@@ -65,7 +65,7 @@ class PgVectorStore:
         for k, v in (where or {}).items():
             if v in (None, ""):
                 continue
-            cl.append(f"metadata->>%s ilike %s")
+            cl.append("metadata->>%s ilike %s")
             p += [k, f"%{v}%"]
         return (" and ".join(cl), p)
 
@@ -75,10 +75,14 @@ class PgVectorStore:
         sql = f"select id, text, metadata, 1-(embedding <=> %s::vector) as score from {self.table}"
         params = [vec]
         if wc:
-            sql += " where " + wc; params += wp
-        sql += " order by embedding <=> %s::vector limit %s"; params += [vec, int(top_k)]
+            sql += " where " + wc
+            params += wp
+        sql += " order by embedding <=> %s::vector limit %s"
+        params += [vec, int(top_k)]
         with self._conn() as c:
-            cur = c.cursor(); cur.execute(sql, params); data = cur.fetchall()
+            cur = c.cursor()
+            cur.execute(sql, params)
+            data = cur.fetchall()
         return [SearchHit(id=r[0], text=r[1], metadata=_meta(r[2]), score=round(float(r[3]), 4)) for r in data]
 
     def lexical_search(self, query: str, top_k: int = 20, where: dict | None = None) -> list[SearchHit]:
@@ -92,12 +96,17 @@ class PgVectorStore:
         wc, wp = self._where(where)
         sql = f"select id, text, metadata from {self.table} where ({ors})"
         if wc:
-            sql += " and " + wc; params += wp
+            sql += " and " + wc
+            params += wp
         sql += f" order by metadata->>'publish_date' desc nulls last limit {int(top_k)}"
         with self._conn() as c:
-            cur = c.cursor(); cur.execute(sql, params); data = cur.fetchall()
+            cur = c.cursor()
+            cur.execute(sql, params)
+            data = cur.fetchall()
         return [SearchHit(id=r[0], text=r[1], metadata=_meta(r[2]), score=0.0) for r in data]
 
     def count(self) -> int:
         with self._conn() as c:
-            cur = c.cursor(); cur.execute(f"select count(*) from {self.table}"); return cur.fetchone()[0]
+            cur = c.cursor()
+            cur.execute(f"select count(*) from {self.table}")
+            return cur.fetchone()[0]

@@ -6,7 +6,7 @@ from typing import Iterable
 
 from .telemetry_envelope import TelemetryEnvelope
 from .usage_fact import QuarantineReason, QuarantineRecord, SourceIdentity, usage_fact_from_envelope
-from .usage_fact_repo import Checkpoint, InMemoryCheckpointStore, InMemoryUsageFactRepository, IngestResult, IngestStatus
+from .usage_fact_repo import InMemoryCheckpointStore, InMemoryUsageFactRepository, IngestResult, IngestStatus
 
 CONSUMER_RUNTIME_PRODUCTION_ENABLED = False
 USAGEFACT_AUTHORITY_SWITCH_ALLOWED = False

@@ -1,11 +1,16 @@
 import json
 
+import pytest
+
 from app.persistence.dual_write import (
+    DualWriteDriftLatch,
+    DualWriteError,
     DualWriteAuditRepository,
     DualWriteMemoryRepository,
     DualWriteRunEventRepository,
     DualWriteSessionRepository,
 )
+from app.persistence.factory import PersistenceBundle, persistence_readiness
 from app.persistence.memory_repo import MemoryRepository
 from app.persistence.run_event_repo import RunEventRepository
 from app.persistence.session_repo import SessionRepository
@@ -87,3 +92,53 @@ def test_dual_write_run_events_copies_materialized_event(tmp_path):
     assert repo.check_run("tenant-a", "run")["ok"]
     assert repo.primary.list_by_run("tenant-a", "run")[0]["event_id"] == event["event_id"]
     assert repo.secondary.list_by_run("tenant-a", "run")[0]["event_id"] == event["event_id"]
+
+
+class _FailingMemory:
+    def add(self, *_args, **_kwargs):
+        raise RuntimeError("postgresql://user:secret@example.invalid/prod")
+
+
+def test_dual_write_latches_red_on_secondary_failure_and_blocks_future_writes(tmp_path):
+    latch = DualWriteDriftLatch()
+    repo = DualWriteMemoryRepository(
+        MemoryRepository(str(tmp_path / "p.db")),
+        _FailingMemory(),
+        strict=False,
+        drift_latch=latch,
+    )
+
+    repo.add("u1", "biao", "user", "pref", "content", [1, 0, 0], tenant_id="tenant-a")
+    status = repo.drift_status()
+
+    assert status["ok"] is False
+    assert status["state"] == "red"
+    assert status["reason"] == "secondary_write_failed"
+    assert status["subject"] == "memory"
+    with pytest.raises(DualWriteError, match="drift latch is red"):
+        repo.add("u1", "biao", "user", "pref2", "content", [1, 0, 0], tenant_id="tenant-a")
+
+
+def test_readiness_reports_sanitized_dual_write_drift() -> None:
+    latch = DualWriteDriftLatch()
+    latch.mark_red(reason="secondary_write_failed", subject="memory")
+    bundle = PersistenceBundle(
+        audit=object(),
+        run_events=object(),
+        memory=object(),
+        sessions=object(),
+        approvals=object(),
+        backend="sqlite",
+        dual_write=True,
+        dual_write_status=latch,
+    )
+
+    readiness = persistence_readiness(bundle)
+    status = readiness["dependencies"]["persistence"]["dual_write_status"]
+
+    assert readiness["ok"] is False
+    assert status["enabled"] is True
+    assert status["ok"] is False
+    assert status["state"] == "red"
+    assert status["reason"] == "secondary_write_failed"
+    assert "secret" not in repr(readiness)

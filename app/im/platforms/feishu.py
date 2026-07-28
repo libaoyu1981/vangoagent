@@ -237,7 +237,6 @@ class FeishuImAdapter:
             approval_id = str(approval.get("approval_id") or "")
             title = str(approval.get("title") or "审批请求")
             description = str(approval.get("description") or "")
-            callback_url = str(approval.get("callback_url") or "")
             card = {
                 "config": {"wide_screen_mode": True},
                 "header": {"title": {"tag": "plain_text", "content": f"🔔 {title}"}},

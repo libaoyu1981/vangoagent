@@ -47,14 +47,14 @@ def test_p08_static_gate_has_disposition_for_every_action():
     report = p08.audit_repo()
 
     assert report["summary"]["ok"] is True
-    assert report["summary"]["route_count"] == 140
-    assert report["summary"]["action_count"] == 150
+    assert report["summary"]["route_count"] == 141
+    assert report["summary"]["action_count"] == 151
     assert report["summary"]["pilot_ready"] == "conditional_owner_review_required"
     assert report["summary"]["enterprise_ready"] == "blocked"
     assert report["summary"]["p17"] == "pilot_ready_planning_only_not_enterprise"
     assert any(check["id"] == "P08-THREAT-OWNER-SIGNOFF-PENDING" for check in report["warnings"])
     assert not any(check["id"] == "P08-P03-E2E-RED" for check in report["warnings"])
-    assert len(report["action_dispositions"]) == 150
+    assert len(report["action_dispositions"]) == 151
     assert not [item for item in report["action_dispositions"] if not item["disposition"]]
     closed = {
         item["code"]: item

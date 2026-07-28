@@ -24,23 +24,33 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.gateway.secret_status import collect_secret_status
 from app.gateway.auth.yudao import YudaoAuth
-from app.gateway.file_preview import FilePreviewError, build_file_preview
 from app.gateway.upload import extract_text
+from app.gateway.workspace_api import (
+    create_workspace_router,
+    workspace_error_response,
+)
 
 from pathlib import Path
-from urllib.parse import urlencode
-
 import casbin
 
 from vango_harness.config import load_config
-from vango_harness.context import Identity, RunContext, TenantContext
+from vango_harness.context import (
+    Identity,
+    RunContext,
+    TenantContext,
+    WorkspaceBindingError,
+    record_workspace_binding_rejection,
+    workspace_binding_metrics_snapshot,
+)
 from vango_harness.budget.policy import BUDGET_POLICY_STATE_KEY, BudgetPolicy
 from vango_harness.loop import AgentLoop
 from vango_harness.messages import Message, Role, ToolCall
@@ -55,17 +65,18 @@ from vango_harness.middleware.rbac import RBACMiddleware
 from vango_harness.middleware.sandbox import SandboxMiddleware
 from vango_harness.middleware.skill_activation import SkillActivationMiddleware
 from vango_harness.middleware.tool_governance import ToolGovernanceMiddleware
+from vango_harness.middleware.workspace_binding import (
+    WorkspaceBindingIntegrityMiddleware,
+)
 from vango_harness.models.registry import (
     get_embedding,
     get_model,
     init_embeddings,
     init_models,
-    registry_status,
 )
 from vango_harness.observability.logging import configure_logging
 from vango_harness.router.intent import route
 from vango_harness.run_events import SINK_STATE_KEY, USAGE_LEDGER_STATE_KEY, record_run_event, with_event_meta
-from vango_harness.secrets.redaction import redact_mapping
 from vango_harness.secrets.ref import parse_secret_ref
 from vango_harness.secrets.resolver import SecretResolver
 from vango_harness.extensions import ExtensionPackageRegistry
@@ -106,8 +117,8 @@ from app.gateway.agent_profiles import build_agent_profiles, get_agent_profile, 
 from app.gateway.tool_catalog import list_tool_catalog
 from app.gateway.tool_permissions import build_tool_permissions
 from app.edition import (
+    EDITION_NAME,
     EDITION_REPAIR_PATHS,
-    EDITION_STATUS_PATH,
     EditionDeniedError,
     EditionMiddleware,
     EditionService,
@@ -121,7 +132,7 @@ from app.automation.store import AutomationStore
 from app.automation.webhook import WebhookVerifier
 from app.im.dispatcher import ImDispatcher
 from app.im.identity import ImIdentityResolver
-from app.im.models import redact_display, stable_hash, validate_channel_enable, validate_channel_spec
+from app.im.models import redact_display, validate_channel_enable, validate_channel_spec
 from app.im.platforms.feishu import FeishuWebhookVerifier
 from app.im.registry import build_default_registry
 from app.im.store import ImStore
@@ -140,7 +151,6 @@ from app.config.versioned import (
     DOMAIN_SKILL_SUPPLY_CHAIN_POLICY,
     P1_CLOSE_DOMAINS,
     P1_5_DOMAINS,
-    VersionedConfigStore,
     build_versioned_config_store,
 )
 from app.mcp.live_contract import static_http_mcp_contract
@@ -158,7 +168,12 @@ from app.observability.evidence import (
     stable_hash,
 )
 from app.ops.backup import backup_status, create_backup
-from app.persistence.approval_repo import ApprovalSafetyError, approval_resolution_hash
+from app.persistence.approval_repo import (
+    APPROVAL_REQUEST_HASH_VERSION_V2,
+    ApprovalSafetyError,
+    approval_resolution_hash,
+    approval_resolution_hash_v2,
+)
 from app.persistence.factory import build_persistence, persistence_readiness
 from app.persistence.pg_migrations import p1_close_pg_migration_report
 from app.p1_close.readiness import build_p1_close_readiness
@@ -190,7 +205,6 @@ from app.rag.quality import build_online_rag_metrics, build_ragflow_ops_snapshot
 from app.rag.rollout import RagRolloutPolicy, RagRolloutStore
 from app.projects.base import Project, ProjectRegistry
 from app.projects.baixingle.project import BaixingleProject
-from app.projects.biao.project import BiaoProject
 from app.projects.crm.project import CrmProject
 from app.projects.erp.project import ErpProject
 from app.projects.mall.project import MallProject
@@ -199,15 +213,17 @@ from app.projects.yanchang.project import YanchangProject
 from app.projects.jianyan.project import JianyanProject, resolve_dsn as resolve_jianyan_dsn
 from app.projects.yanchang.vision import FIELDS as WB_FIELDS, coerce, is_image, recognize_weighbill, validate
 from app.projects.yanchang.yanchang_db import YanchangDB, resolve_dsn
-from app.projects.biao.rls import set_unscoped_policy
 from app.security.script_execution import (
     ScriptExecutionPolicyError,
     resolve_script_execution_enabled,
 )
+from app.workspaces.bootstrap import build_community_workspace_runtime
+from app.workspaces.contracts import ActorContext, WorkspaceControlError
+from app.workspaces.state_scope import WorkspaceStateError, require_workspace_state_authority
 
 # app 声明部署/项目必填项（内核 loader 只校验框架级键，保持中立）
 CFG = load_config(required=[
-    "biao.pg_dsn", "security.rbac_model", "security.rbac_policy", "security.audit_db",
+    "security.rbac_model", "security.rbac_policy", "security.audit_db",
     "yudao.base_url", "sessions.db",
 ])
 if os.getenv("VANGO_YUDAO_AUTH_MODE"):
@@ -221,7 +237,6 @@ init_models(CFG)
 init_embeddings(CFG)
 # RLS：real/production 下 unknown data_scope 必须 fail-close，除非显式危险覆盖。
 _RLS_ALLOW_UNSCOPED = validate_rls_startup_policy(CFG)
-set_unscoped_policy(_RLS_ALLOW_UNSCOPED)
 if _RLS_ALLOW_UNSCOPED:
     logger.warning("DANGEROUS RLS: rls_allow_unscoped=true - unknown data_scope will be allowed.")
 
@@ -296,11 +311,17 @@ def validate_cors_startup_policy(config: dict) -> list[str]:
 
 
 _CORS_ORIGINS = validate_cors_startup_policy(CFG)
+if EDITION_NAME == "community":
+    try:
+        _CORS_ORIGINS = _LICENSE_SERVICE.validate_cors_origins(_CORS_ORIGINS)
+    except ValueError as exc:
+        raise TenantPolicyError(f"Refusing to start: {exc}") from exc
 try:
     _RUN_SKILL_SCRIPT_ENABLED = resolve_script_execution_enabled(
         CFG,
         environ=os.environ,
         production_or_public=_production_or_public_exposure_requested(CFG),
+        community_edition=EDITION_NAME == "community",
     )
 except ScriptExecutionPolicyError as exc:
     raise TenantPolicyError(f"Refusing to start: {exc}") from exc
@@ -406,11 +427,7 @@ _FILE_CENTER_SERVICE = FileCenterService(
 set_document_policy_checker(_FILE_CENTER_STORE.document_filter_reason)
 _KNOWLEDGE_REGISTRY = KnowledgeRegistryStore.from_config(_EFFECTIVE_CFG, config_store=_CONFIG_STORE)
 _RAG_ROLLOUT = RagRolloutStore.from_config(_EFFECTIVE_CFG, config_store=_CONFIG_STORE)
-_PROJECTS = ProjectRegistry(default_key=CFG.get("default_project", "biao"))
-_PROJECTS.register(BiaoProject(CFG, _ROOT))  # 加项目=再 register 一行，下方组合逻辑不动
-_PROJECTS.register(YanchangProject(CFG, _ROOT))  # 延长物流（平台第二真实样本）
-_PROJECTS.register(JianyanProject(CFG, _ROOT))  # 检验经营分析（平台第三真实样本 · 自包含 skill 示范）
-_PROJECTS.register(BaixingleProject(CFG, _ROOT))  # 百姓乐大药房（arkClaw/OpenClaw skills 兼容样本）
+_PROJECTS = ProjectRegistry(default_key=CFG.get("default_project", "crm"))
 _PROJECTS.register(CrmProject(CFG, _ROOT))  # 客户营销（Yudao CRM 传统行业数据演示）
 _PROJECTS.register(ErpProject(CFG, _ROOT))  # 企业资源计划（Yudao ERP 传统行业数据演示）
 _PROJECTS.register(MallProject(CFG, _ROOT))  # 电商运营（Yudao Mall 传统行业数据演示）
@@ -424,6 +441,18 @@ try:
     _LICENSE_SERVICE.validate_profile_catalog(_AGENT_PROFILES)
 except ValueError as exc:
     raise TenantPolicyError(f"Refusing to start: invalid community profile license config: {exc}") from exc
+_COMMUNITY_WORKSPACE_RUNTIME = build_community_workspace_runtime(
+    repository=_PERSISTENCE.workspace_control,
+    config=CFG,
+    edition=EDITION_NAME,
+    runtime_profile_projects={
+        profile.key: profile.project_code for profile in _AGENT_PROFILES.values()
+    },
+    runtime_enabled_profile_keys={
+        profile.key for profile in _AGENT_PROFILES.values() if profile.enabled
+    },
+    auth_mode=CFG.get("yudao", {}).get("auth_mode", "mock"),
+)
 
 
 def _licensed_profile(key: str | None):
@@ -472,9 +501,13 @@ def _build_sub_loop(ctx: RunContext) -> AgentLoop:
     return AgentLoop(
         get_model(model_name),
         Pipeline([
+            WorkspaceBindingIntegrityMiddleware(
+                required=_COMMUNITY_WORKSPACE_RUNTIME.enabled
+            ),
             BudgetMiddleware(_BUDGET_POLICY),
+            SandboxMiddleware(_SUB_REGISTRY),
             RBACMiddleware(_ENFORCER, _SUB_REGISTRY.names(), _TOOL_PERMISSIONS, _AUTHZ_SOURCE, _AUTHZ_FAIL_CLOSED),
-            EditionMiddleware(_LICENSE_SERVICE, _SUB_REGISTRY.names()),
+            EditionMiddleware(_LICENSE_SERVICE, _SUB_REGISTRY),
             ToolGovernanceMiddleware(_SUB_REGISTRY),
             ApprovalMiddleware(_APPROVALS, _SUB_REGISTRY),
             ContextInjectMiddleware(sub_prompt),
@@ -522,6 +555,9 @@ _YUDAO_AUTH = YudaoAuth(
     cache_ttl=CFG["yudao"].get("cache_ttl", 60),
     agent_permission_path=CFG["yudao"].get("agent_permission_path", "/system/auth/get-agent-permission"),
     tenant_id=CFG["yudao"].get("tenant_id"),
+    allow_legacy_mock_snapshots=bool(
+        CFG["yudao"].get("allow_legacy_mock_snapshots", False)
+    ),
 )
 logger.info("yudao auth ready: mode=%s", CFG["yudao"].get("auth_mode"))
 
@@ -529,7 +565,7 @@ logger.info("yudao auth ready: mode=%s", CFG["yudao"].get("auth_mode"))
 _SESSIONS = _PERSISTENCE.sessions
 
 # yanchang 业务库（磅单/计划入库受控写路径；问数工具用只读）
-_YANCHANG_DB = YanchangDB(resolve_dsn(CFG))
+_YANCHANG_DB = None  # Community candidate excludes Yanchang startup resources.
 
 # demo 身份解析（无 token 时的 dev 兜底）：user_id → roles + 数据域 attrs
 _DEMO_IDENTITY = {
@@ -558,10 +594,13 @@ def build_loop(project: Project, profile=None) -> AgentLoop:
         system_prompt = f"{BASE_PROMPT}\n\nAgent Profile：{profile.name}\n{profile.persona}"
     _comp = _EFFECTIVE_CFG.get("compaction", {})
     pipeline = Pipeline([
+        WorkspaceBindingIntegrityMiddleware(
+            required=_COMMUNITY_WORKSPACE_RUNTIME.enabled
+        ),
         BudgetMiddleware(_BUDGET_POLICY),
         SandboxMiddleware(_REGISTRY),
         RBACMiddleware(_ENFORCER, _ALL_TOOLS, _TOOL_PERMISSIONS, _AUTHZ_SOURCE, _AUTHZ_FAIL_CLOSED),  # 算可用工具集 + 拦越权
-        EditionMiddleware(_LICENSE_SERVICE, _ALL_TOOLS),               # 产品权益与 RBAC 求交，调用前再次校验
+        EditionMiddleware(_LICENSE_SERVICE, _REGISTRY),               # 产品权益与 RBAC 求交，调用前再次校验
         ToolGovernanceMiddleware(_REGISTRY),
         ApprovalMiddleware(_APPROVALS, _REGISTRY),                     # 高风险写工具 draft -> approve -> commit
         SkillActivationMiddleware(_SKILLS, default_skill),   # 激活技能：注入正文 + 收窄工具（与 RBAC 求交）
@@ -1240,7 +1279,7 @@ async def _identity(request: Request, fallback_user: str = "demo-user") -> Ident
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         return await _YUDAO_AUTH.resolve(auth[7:].strip())
-    if _YUDAO_AUTH.mode == "mock":
+    if _YUDAO_AUTH.mode == "mock" and EDITION_NAME != "community":
         return resolve_identity(fallback_user)
     return None
 
@@ -1267,6 +1306,68 @@ def _tenant_context(identity: Identity, request: Request | None = None):
     return tenant_context_from_identity(identity, CFG, headers=headers, auth_mode=_YUDAO_AUTH.mode)
 
 
+def _session_scope_mismatch() -> WorkspaceBindingError:
+    error = WorkspaceBindingError(
+        "WORKSPACE_BINDING_MISMATCH",
+        "Session scope does not match the trusted Workspace binding",
+    )
+    record_workspace_binding_rejection(
+        stage="session_gate",
+        code=error.code,
+    )
+    return error
+
+
+async def _session_call(
+    ctx: RunContext,
+    operation: str,
+    /,
+    *args,
+    **kwargs,
+):
+    """Guard every Community Chat Session access with the trusted run binding."""
+
+    def exact_scope_text_matches(supplied: object, expected: object) -> bool:
+        if type(supplied) is not str or type(expected) is not str:
+            return False
+        try:
+            supplied_bytes = supplied.encode("utf-8", errors="strict")
+            expected_bytes = expected.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return False
+        return supplied_bytes == expected_bytes
+
+    if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        scope = ctx.require_workspace_binding(stage="session_gate")
+    else:
+        scope = ctx.optional_workspace_binding(stage="session_gate")
+    if scope is not None:
+        for scope_key, expected in (
+            ("tenant_id", scope.tenant_id),
+            ("installation_scope_id", scope.installation_scope_id),
+            ("workspace_id", scope.workspace_id),
+            ("project_id", scope.project_id),
+            ("profile_key", scope.profile_key),
+            ("agent_instance_id", scope.agent_instance_id),
+        ):
+            if scope_key in kwargs:
+                if not exact_scope_text_matches(kwargs[scope_key], expected):
+                    raise _session_scope_mismatch()
+                kwargs[scope_key] = expected
+        if (
+            "workspace_binding" in kwargs
+            and kwargs["workspace_binding"] is not scope.binding_proof
+        ):
+            raise _session_scope_mismatch()
+        if "workspace_binding" in kwargs:
+            kwargs["workspace_binding"] = scope.binding_proof
+        # Session repositories currently key rows by Tenant. Never trust a
+        # duplicated caller value when a runtime binding is available.
+        kwargs["tenant_id"] = scope.tenant_id
+    repository_call = getattr(_SESSIONS, operation)
+    return await asyncio.to_thread(repository_call, *args, **kwargs)
+
+
 def _tenant_id(identity: Identity, request: Request | None = None) -> str:
     return _tenant_context(identity, request).tenant_id
 
@@ -1284,7 +1385,83 @@ def _approval_tool(tool_name: str):
         raise
 
 
-def _approval_ctx(row: dict, identity: Identity, tenant) -> RunContext:
+def _approval_authority_locator(row: dict) -> dict[str, Any] | None:
+    required = (
+        "installation_scope_id",
+        "tenant_id",
+        "workspace_id",
+        "project",
+        "profile_key",
+        "agent_instance_id",
+        "workspace_version",
+        "agent_instance_version",
+    )
+    if not all(row.get(key) is not None and str(row.get(key)).strip() for key in required):
+        return None
+    return {
+        "installation_scope_id": str(row["installation_scope_id"]),
+        "tenant_id": str(row["tenant_id"]),
+        "workspace_id": str(row["workspace_id"]),
+        "project_id": str(row["project"]),
+        "profile_key": str(row["profile_key"]),
+        "agent_instance_id": str(row["agent_instance_id"]),
+        "workspace_version": int(row["workspace_version"]),
+        "agent_instance_version": int(row["agent_instance_version"]),
+    }
+
+
+async def _approval_get_for_resolve(
+    tenant,
+    approval_id: str,
+    identity: Identity,
+) -> tuple[dict | None, object | None]:
+    row = await asyncio.to_thread(_APPROVALS.get, tenant.tenant_id, approval_id)
+    if row is not None:
+        return row, None
+    if not _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        return None, None
+    actor = ActorContext(tenant_id=tenant.tenant_id, subject_id=identity.user_id)
+    try:
+        instances = await asyncio.to_thread(
+            _COMMUNITY_WORKSPACE_RUNTIME.list_profile_instances,
+            actor,
+        )
+    except WorkspaceControlError:
+        return None, None
+    for instance in instances:
+        try:
+            probe_authority = await asyncio.to_thread(
+                _COMMUNITY_WORKSPACE_RUNTIME.resolve_enabled_authority,
+                actor,
+                project_id=instance.project_id,
+                profile_key=instance.profile_key,
+            )
+            probe_scope = require_workspace_state_authority(probe_authority)
+            row = await asyncio.to_thread(
+                _APPROVALS.get,
+                tenant.tenant_id,
+                approval_id,
+                authority=probe_scope,
+            )
+            if row is None:
+                continue
+            locator = _approval_authority_locator(row)
+            if locator is None:
+                return row, None
+            authority = await asyncio.to_thread(
+                _COMMUNITY_WORKSPACE_RUNTIME.revalidate_persisted_authority,
+                **locator,
+            )
+            return row, require_workspace_state_authority(authority)
+        except (TypeError, ValueError, WorkspaceControlError, WorkspaceStateError):
+            continue
+    return None, None
+
+
+def _approval_ctx(row: dict, identity: Identity, tenant, *, authority: object | None = None) -> RunContext:
+    state = {"agent_profile": row.get("profile_key")} if authority is not None else {}
+    binding = getattr(authority, "binding_proof", None) or getattr(authority, "binding", None)
+    authority_proof = getattr(authority, "authority_proof", None) or authority
     ctx = RunContext(
         run_id=row["run_id"],
         request_id=str(row.get("request_id") or ""),
@@ -1294,7 +1471,11 @@ def _approval_ctx(row: dict, identity: Identity, tenant) -> RunContext:
         tenant=tenant,
         identity=identity,
         project=row["project"],
+        workspace_binding=binding,
+        state=state,
     )
+    if authority is not None:
+        ctx.state["workspace_state_authority"] = authority_proof
     return _attach_observability(ctx)
 
 
@@ -2448,6 +2629,19 @@ async def _file_center_ticker() -> None:
 async def lifespan(app: FastAPI):
     """启动期异步装配工具：mcp 用 await discover（不再 asyncio.run，兼容 uvicorn）+ 超时 + 失败降级 inproc。"""
     global _ALL_TOOLS, _MCP_MANAGER, _TOOL_PERMISSIONS
+    if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        try:
+            await asyncio.to_thread(_COMMUNITY_WORKSPACE_RUNTIME.bootstrap)
+        except Exception as exc:
+            error_code = getattr(
+                exc,
+                "code",
+                "COMMUNITY_WORKSPACE_BOOTSTRAP_FAILED",
+            )
+            logger.error("community workspace bootstrap failed: code=%s", error_code)
+            raise TenantPolicyError(
+                f"Refusing to start: community workspace bootstrap failed ({error_code})"
+            ) from exc
     if _TOOLS_MODE == "mcp":
         try:
             _MCP_MANAGER = McpManager(_runtime_http_mcp_specs(), cwd=str(_ROOT), projects=_PROJECTS)
@@ -2468,7 +2662,14 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(_register_project_tools)  # 同步 pkl load(~57MB)卸到线程池
         logger.info("inproc tools loaded: names=%s", _SUB_REGISTRY.names())
     # lead 专属工具 + 可用工具集（数据工具就绪后）
-    _REGISTRY.register(TaskTool(SubagentExecutor(_build_sub_loop)))
+    _REGISTRY.register(
+        TaskTool(
+            SubagentExecutor(
+                _build_sub_loop,
+                workspace_binding_required=_COMMUNITY_WORKSPACE_RUNTIME.enabled,
+            )
+        )
+    )
     _REGISTRY.register(ActivateSkillTool(_SKILLS))  # 模型自主激活技能（仅 lead）
     _REGISTRY.register(RememberTool(_MEMORY, _EMB))  # 长期记忆写入（仅 lead）
     # 现有 run_skill_script 仍与 Agent 同容器/网络/挂载。production/public 必须 fail closed，
@@ -2491,11 +2692,22 @@ async def lifespan(app: FastAPI):
     logger.info("lead tools ready: names=%s", _ALL_TOOLS)
     # 定时任务心跳（可用 automation.ticker_enabled: false 关闭，测试/多副本 leader 场景用）
     ticker_task: asyncio.Task | None = None
-    if bool((_EFFECTIVE_CFG.get("automation") or {}).get("ticker_enabled", True)):
+    ticker_requested = bool(
+        (_EFFECTIVE_CFG.get("automation") or {}).get("ticker_enabled", True)
+    )
+    ticker_allowed = _LICENSE_SERVICE.allows(
+        "automation.run",
+        operation="automation.ticker.start",
+    )
+    if ticker_requested and ticker_allowed:
         ticker_task = asyncio.create_task(_automation_ticker())
+    elif ticker_requested:
+        logger.warning("automation ticker disabled by edition policy")
     file_ticker_task: asyncio.Task | None = None
-    if bool(_FILE_CENTER_CFG.worker_enabled):
+    if bool(_FILE_CENTER_CFG.worker_enabled) and EDITION_NAME != "community":
         file_ticker_task = asyncio.create_task(_file_center_ticker())
+    elif bool(_FILE_CENTER_CFG.worker_enabled):
+        logger.warning("file-center provider worker disabled by community edition policy")
     license_watcher_task = asyncio.create_task(watch_edition(_LICENSE_SERVICE))
     try:
         yield
@@ -2521,9 +2733,17 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="VangoAgent", version="0.0.1", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_CORS_ORIGINS or ["*"],
+    allow_origins=_CORS_ORIGINS,
     allow_methods=["*"], allow_headers=["*"], allow_credentials=False,
 )
+if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+    app.include_router(
+        create_workspace_router(
+            runtime=_COMMUNITY_WORKSPACE_RUNTIME,
+            resolve_identity=_identity,
+            resolve_tenant=lambda identity: _tenant_context(identity),
+        )
+    )
 
 
 @app.middleware("http")
@@ -2531,7 +2751,9 @@ async def product_license_http_gate(request: Request, call_next):
     """Deployment-level fail-close before identity/RBAC and domain handlers."""
 
     path = request.url.path
-    if request.method.upper() == "OPTIONS" or path in EDITION_REPAIR_PATHS:
+    if request.method.upper() == "OPTIONS" or (
+        request.method.upper() in {"GET", "HEAD"} and path in EDITION_REPAIR_PATHS
+    ):
         return await call_next(request)
     if path.startswith("/v1/"):
         try:
@@ -2579,7 +2801,27 @@ async def product_license_denied(_: Request, exc: EditionDeniedError):
     return JSONResponse(exc.to_public_dict(), status_code=status_code)
 
 
+@app.exception_handler(WorkspaceBindingError)
+async def workspace_binding_error(
+    _: Request,
+    exc: WorkspaceBindingError,
+) -> JSONResponse:
+    status = (
+        422
+        if exc.code == "WORKSPACE_BINDING_ARGUMENT_FORBIDDEN"
+        else 503
+    )
+    return _problem_response(
+        status,
+        exc.code.replace("_", " ").title(),
+        "Trusted Workspace binding validation failed.",
+        code=exc.code,
+    )
+
+
 class ChatIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     message: str
     thread_id: str | None = None
     user_id: str = "demo-user"
@@ -2587,6 +2829,50 @@ class ChatIn(BaseModel):
     truncate_to: int | None = None  # 编辑重发/重生成：处理前把服务端历史截断到此条数
     regenerate: bool = False  # true=历史已含本用户轮，不再追加 user 消息（重生成上一答案）
     attachments: list[dict] | None = None  # 附件元信息 [{name,chars}]，存 meta 供前端显示 chip（正文在 message 内）
+
+
+_COMMUNITY_CHAT_SCOPE_HEADERS = (
+    "x-tenant-id",
+    "x-vango-tenant",
+    "x-workspace-id",
+    "x-agent-instance-id",
+    "x-installation-scope-id",
+)
+_COMMUNITY_CHAT_SCOPE_BODY_FIELDS = frozenset(
+    {
+        "tenant_id",
+        "workspace_id",
+        "agent_instance_id",
+        "installation_scope_id",
+        "project_id",
+        "workspace_binding",
+    }
+)
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error(request: Request, exc: RequestValidationError):
+    if (
+        _COMMUNITY_WORKSPACE_RUNTIME.enabled
+        and request.url.path == "/v1/chat"
+        and any(
+            error.get("type") == "extra_forbidden"
+            and error.get("loc")
+            and error["loc"][-1] in _COMMUNITY_CHAT_SCOPE_BODY_FIELDS
+            for error in exc.errors()
+        )
+    ):
+        record_workspace_binding_rejection(
+            stage="resolve",
+            code="WORKSPACE_BINDING_ARGUMENT_FORBIDDEN",
+        )
+        return _problem_response(
+            422,
+            "Workspace Binding Argument Forbidden",
+            "Community Chat does not accept client-supplied scope identities.",
+            code="WORKSPACE_BINDING_ARGUMENT_FORBIDDEN",
+        )
+    return await request_validation_exception_handler(request, exc)
 
 
 class FileActionIn(BaseModel):
@@ -2599,16 +2885,41 @@ async def health():
     return {"ok": True}
 
 
-@app.get(EDITION_STATUS_PATH)
+@app.get("/v1/license/status")
 async def public_edition_status():
     """Deliberately redacted edition status; never returns sensitive material."""
 
     _LICENSE_SERVICE.refresh_if_changed()
-    return _LICENSE_SERVICE.status_public()
+    status = _LICENSE_SERVICE.status_public()
+    if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        workspace_status = await asyncio.to_thread(
+            _COMMUNITY_WORKSPACE_RUNTIME.status_public
+        )
+        status["workspace_runtime"] = workspace_status
+    return status
 
 
 async def _gateway_readiness_status() -> dict:
     status = await asyncio.to_thread(persistence_readiness, _PERSISTENCE, CFG)
+    rejection_counts, state_shadow_counts = workspace_binding_metrics_snapshot()
+    status.setdefault("dependencies", {})["workspace_binding_metrics"] = {
+        "ok": True,
+        "content_included": False,
+        "rejection_total": sum(int(value) for value in rejection_counts.values()),
+        "state_shadow_total": sum(int(value) for value in state_shadow_counts.values()),
+        "rejection_series": len(rejection_counts),
+        "state_shadow_series": len(state_shadow_counts),
+    }
+    if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        workspace_runtime = await asyncio.to_thread(
+            _COMMUNITY_WORKSPACE_RUNTIME.readiness
+        )
+        status.setdefault("dependencies", {})[
+            "community_workspace_runtime"
+        ] = workspace_runtime
+        status["ok"] = bool(
+            status.get("ok", True) and workspace_runtime.get("ok", False)
+        )
     signing_configured = bool((CFG.get("security") or {}).get("audit_hmac_secret"))
     signing_required = is_real_or_production(CFG)
     status.setdefault("dependencies", {})["audit_signing"] = {
@@ -2648,7 +2959,23 @@ def _readiness_summary_dependencies(status: dict) -> dict[str, dict]:
             "ok": bool(ok_value),
             "content_included": False,
         }
-        for key in ("status", "backend", "configured", "required", "verification_status"):
+        for key in (
+            "status",
+            "backend",
+            "configured",
+            "required",
+            "verification_status",
+            "enabled",
+            "state",
+            "reason",
+            "generation",
+            "primary",
+            "secondary",
+            "rejection_total",
+            "state_shadow_total",
+            "rejection_series",
+            "state_shadow_series",
+        ):
             if key in dep:
                 row[key] = dep[key]
         failed_gates = dep.get("failed_gates")
@@ -2694,6 +3021,31 @@ async def admin_readiness_summary(request: Request):
     return body
 
 
+def _workspace_binding_metrics_text() -> str:
+    rejection_counts, state_shadow_counts = workspace_binding_metrics_snapshot()
+    text = (
+        "\n# HELP vango_workspace_binding_rejection_total "
+        "Trusted Workspace binding rejections by fixed stage and reason.\n"
+        "# TYPE vango_workspace_binding_rejection_total counter\n"
+    )
+    for (stage, reason), count in sorted(rejection_counts.items()):
+        text += (
+            "vango_workspace_binding_rejection_total"
+            f'{{stage="{stage}",reason="{reason}"}} {count}\n'
+        )
+    text += (
+        "# HELP vango_workspace_binding_state_shadow_total "
+        "Workspace binding state shadow attempts by fixed key class.\n"
+        "# TYPE vango_workspace_binding_state_shadow_total counter\n"
+    )
+    for key_class, count in sorted(state_shadow_counts.items()):
+        text += (
+            "vango_workspace_binding_state_shadow_total"
+            f'{{key_class="{key_class}"}} {count}\n'
+        )
+    return text
+
+
 @app.get("/metrics")
 async def metrics(request: Request, project: str | None = None, limit: int = 1000):
     ident = await _identity(request)
@@ -2710,6 +3062,7 @@ async def metrics(request: Request, project: str | None = None, limit: int = 100
     usage_rows = _USAGE_LEDGER.query(tenant.tenant_id, project=project, limit=window)["rows"]
     ready_status = await asyncio.to_thread(persistence_readiness, _PERSISTENCE, CFG)
     text = build_metrics_text(rows, usage_rows=usage_rows, readiness_ok=bool(ready_status.get("ok")))
+    text += _workspace_binding_metrics_text()
     snapshot = _LICENSE_SERVICE.snapshot()
     text += (
         f'\nvango_license_state{{state="{snapshot.state.value}"}} 1\n'
@@ -2728,6 +3081,19 @@ async def metrics(request: Request, project: str | None = None, limit: int = 100
 async def chat(body: ChatIn, request: Request):
     if _RUNTIME_DRAINING:
         return JSONResponse({"detail": "runtime_draining", "runtime": _runtime_config_status()}, status_code=503)
+    if _COMMUNITY_WORKSPACE_RUNTIME.enabled and any(
+        header in request.headers for header in _COMMUNITY_CHAT_SCOPE_HEADERS
+    ):
+        record_workspace_binding_rejection(
+            stage="resolve",
+            code="WORKSPACE_BINDING_ARGUMENT_FORBIDDEN",
+        )
+        return _problem_response(
+            422,
+            "Workspace Binding Argument Forbidden",
+            "Community Chat does not accept client-supplied scope identities.",
+            code="WORKSPACE_BINDING_ARGUMENT_FORBIDDEN",
+        )
     identity = await _identity(request, body.user_id)
     if identity is None:
         return JSONResponse({"detail": "无效或过期的 token"}, status_code=401)
@@ -2739,6 +3105,25 @@ async def chat(body: ChatIn, request: Request):
         return JSONResponse({"detail": "消息不能为空"}, status_code=400)
 
     # 项目解析：profile 可声明默认项目；显式 project 与 profile 冲突时拒绝，避免会话串项目。
+    header_profile = (
+        request.headers.get("x-vango-agent-profile") or ""
+    ).strip()
+    explicit_profile = (body.profile_key or "").strip()
+    if (
+        _COMMUNITY_WORKSPACE_RUNTIME.enabled
+        and explicit_profile
+        and header_profile
+        and explicit_profile != header_profile
+    ):
+        return workspace_error_response(
+            request,
+            WorkspaceControlError(
+                "COMMUNITY_AGENT_SELECTOR_CONFLICT",
+                "body and header Agent profile selectors conflict",
+            ),
+            operation="agent.run.interactive",
+            capability="agent.run.interactive",
+        )
     profile_name = _profile_key(request, body.profile_key)
     requested_project = request.headers.get("x-vango-project")
     try:
@@ -2760,47 +3145,115 @@ async def chat(body: ChatIn, request: Request):
         project.key,
         operation=f"chat.project_profile:{project.key}",
     )
+    workspace_binding = None
+    if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        workspace_actor = ActorContext(
+            tenant_id=tenant.tenant_id,
+            subject_id=identity.user_id,
+        )
+        try:
+            workspace_binding = await asyncio.to_thread(
+                _COMMUNITY_WORKSPACE_RUNTIME.resolve_enabled_binding,
+                workspace_actor,
+                project_id=project.key,
+                profile_key=profile.key if profile is not None else None,
+            )
+        except Exception as exc:
+            return workspace_error_response(
+                request,
+                exc,
+                operation="agent.run.interactive",
+                capability="agent.run.interactive",
+            )
+
+    cid = body.thread_id or str(uuid.uuid4())
+    request_id = _header_or_uuid(request, "x-request-id")
+    trace = _trace_context(request)
+    try:
+        ctx = RunContext(
+            run_id=str(uuid.uuid4()),
+            request_id=request_id,
+            trace_id=trace.trace_id,
+            thread_id=cid,
+            tenant_id=tenant.tenant_id,
+            tenant=tenant,
+            identity=identity,
+            project=project.key,
+            workspace_binding=workspace_binding,
+        )
+        _attach_observability(ctx, trace)
+        if profile:
+            ctx.state["profile_key"] = profile.key
+            ctx.state["agent_profile"] = profile.key
+        if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+            ctx.require_workspace_binding()
+    except Exception as exc:
+        if isinstance(exc, WorkspaceBindingError):
+            return await workspace_binding_error(request, exc)
+        return workspace_error_response(
+            request,
+            exc,
+            operation="agent.run.interactive",
+            capability="agent.run.interactive",
+        )
 
     # 会话：thread_id 即会话 id；新建则建会话；他人会话 → 403
     # sqlite 为同步调用，统一用 to_thread 卸到线程池，避免阻塞 asyncio 事件循环（并发会话）
-    cid = body.thread_id or str(uuid.uuid4())
-    conv = await asyncio.to_thread(_SESSIONS.get_conversation, cid, tenant_id=tenant.tenant_id)
+    conv = await _session_call(
+        ctx,
+        "get_conversation",
+        cid,
+        tenant_id=tenant.tenant_id,
+    )
     if conv and conv["user_id"] != identity.user_id:
         return JSONResponse({"detail": "无权访问该会话"}, status_code=403)
     if not conv:
-        await asyncio.to_thread(
-            _SESSIONS.create_conversation, identity.user_id, body.message, project.key, cid, tenant_id=tenant.tenant_id
+        await _session_call(
+            ctx,
+            "create_conversation",
+            identity.user_id,
+            body.message,
+            project.key,
+            cid,
+            tenant_id=tenant.tenant_id,
         )
     if body.truncate_to is not None:  # 编辑重发/重生成：先截断历史到分叉点，避免重复轮次留库
-        await asyncio.to_thread(_SESSIONS.truncate, cid, body.truncate_to, tenant_id=tenant.tenant_id)
+        await _session_call(
+            ctx,
+            "truncate",
+            cid,
+            body.truncate_to,
+            tenant_id=tenant.tenant_id,
+        )
     if not body.regenerate:  # regenerate=历史已含该用户轮（仅重答），不再追加；否则追加本轮 user 消息
         _att_meta = {"attachments": body.attachments} if body.attachments else None
-        await asyncio.to_thread(_SESSIONS.add_message, cid, "user", body.message, _att_meta, tenant_id=tenant.tenant_id)
+        await _session_call(
+            ctx,
+            "add_message",
+            cid,
+            "user",
+            body.message,
+            _att_meta,
+            tenant_id=tenant.tenant_id,
+        )
 
     # 历史回灌（已含本轮 user，除非 regenerate）。重生成时锚点取库里末条 user，不信任前端传值（防重载后不一致）。
-    msg_rows = await asyncio.to_thread(_SESSIONS.list_messages, cid, tenant_id=tenant.tenant_id)
+    msg_rows = await _session_call(
+        ctx,
+        "list_messages",
+        cid,
+        tenant_id=tenant.tenant_id,
+    )
     anchor = body.message
     if body.regenerate:
         anchor = next((m["content"] for m in reversed(msg_rows) if m["role"] == "user"), body.message)
 
-    request_id = _header_or_uuid(request, "x-request-id")
-    trace = _trace_context(request)
     loop = build_loop(project, profile)
-    ctx = RunContext(
-        run_id=str(uuid.uuid4()),
-        request_id=request_id,
-        trace_id=trace.trace_id,
-        thread_id=cid,
-        tenant_id=tenant.tenant_id,
-        tenant=tenant,
-        identity=identity,
-        project=project.key,
-    )
-    _attach_observability(ctx, trace)
     if profile:
-        ctx.state["agent_profile"] = profile.key
         ctx.state["profile_model"] = profile.default_model
         ctx.state["knowledge_ids"] = _runtime_knowledge_ids_for_profile(identity, tenant, project.key, profile)
+    if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        ctx.require_workspace_binding()
     route(ctx, anchor, project.intent_keywords, project.intent_default)  # 规则打标，写 ctx.state['intent']（仅审计）
     ctx.state["current_message"] = anchor  # 本轮问题锚点（技能激活/审计据此定位本轮）
     if needs_server_datetime(anchor):
@@ -2830,7 +3283,11 @@ async def chat(body: ChatIn, request: Request):
                     _result["content"] = ev.data.get("content", "")
                 yield f"event: {ev.type}\ndata: {json.dumps(ev.data, ensure_ascii=False, default=str)}\n\n"
         except Exception as e:
-            err = f"对话处理出错：{type(e).__name__}: {e}"
+            err = (
+                f"对话处理出错：{e.code}"
+                if isinstance(e, WorkspaceBindingError)
+                else f"对话处理出错：{type(e).__name__}: {e}"
+            )
             row = None
             if not ctx.state.get("run_error_recorded"):
                 row = await record_run_event(ctx, "error", {"message": err, "error_type": type(e).__name__})
@@ -2842,10 +3299,20 @@ async def chat(body: ChatIn, request: Request):
                 _result["content"] = f"[错误] {err}"
 
     async def _save_assistant():
-        await asyncio.to_thread(
-            _SESSIONS.add_message, cid, "assistant", _result.get("content") or "[无内容]", tenant_id=tenant.tenant_id
+        await _session_call(
+            ctx,
+            "add_message",
+            cid,
+            "assistant",
+            _result.get("content") or "[无内容]",
+            tenant_id=tenant.tenant_id,
         )
-        await asyncio.to_thread(_SESSIONS.touch, cid, tenant_id=tenant.tenant_id)
+        await _session_call(
+            ctx,
+            "touch",
+            cid,
+            tenant_id=tenant.tenant_id,
+        )
 
     return StreamingResponse(gen(), media_type="text/event-stream", background=BackgroundTask(_save_assistant))
 
@@ -3386,7 +3853,7 @@ async def resolve_approval(approval_id: str, body: ApprovalResolveIn, request: R
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    row = await asyncio.to_thread(_APPROVALS.get, tenant.tenant_id, approval_id)
+    row, authority = await _approval_get_for_resolve(tenant, approval_id, ident)
     if not row:
         return JSONResponse({"detail": "审批请求不存在"}, status_code=404)
     if row["user_id"] != ident.user_id and not (_ADMIN_ROLES & set(ident.roles or [])):
@@ -3394,18 +3861,28 @@ async def resolve_approval(approval_id: str, body: ApprovalResolveIn, request: R
     if not _can_use(ident, row["project"], row["tool_name"]):
         return _authz_denied(row["tool_name"])
 
-    ctx = _approval_ctx(row, ident, tenant)
+    ctx = _approval_ctx(row, ident, tenant, authority=authority)
     resolve_idempotency_key = (request.headers.get("idempotency-key") or "").strip()
     resolve_reason = (body.reason or "").strip()
     resolve_ticket = (body.ticket or body.change_id or "").strip()
     resolve_expected_version = (body.expected_version or "").strip()
-    resolve_hash = approval_resolution_hash(
-        approval_id=approval_id,
-        decision=body.decision,
-        reason=resolve_reason,
-        ticket=resolve_ticket,
-        expected_version=resolve_expected_version,
-    )
+    if row.get("request_hash_version") == APPROVAL_REQUEST_HASH_VERSION_V2:
+        resolve_hash = approval_resolution_hash_v2(
+            row,
+            decision=body.decision,
+            reason=resolve_reason,
+            ticket=resolve_ticket,
+            expected_version=resolve_expected_version,
+            idempotency_key=resolve_idempotency_key,
+        )
+    else:
+        resolve_hash = approval_resolution_hash(
+            approval_id=approval_id,
+            decision=body.decision,
+            reason=resolve_reason,
+            ticket=resolve_ticket,
+            expected_version=resolve_expected_version,
+        )
     if body.decision == "reject":
         if row["status"] != "pending":
             return JSONResponse({"detail": f"当前状态不可拒绝：{row['status']}", "status": row["status"]}, status_code=409)
@@ -3420,6 +3897,7 @@ async def resolve_approval(approval_id: str, body: ApprovalResolveIn, request: R
                 request_hash=resolve_hash,
                 expected_version=resolve_expected_version,
                 ticket=resolve_ticket,
+                authority=authority,
             )
         except ApprovalSafetyError as e:
             return JSONResponse({"detail": e.detail, "code": e.code, **_approval_response(row)}, status_code=e.status_code)
@@ -3440,6 +3918,7 @@ async def resolve_approval(approval_id: str, body: ApprovalResolveIn, request: R
             request_hash=resolve_hash,
             expected_version=resolve_expected_version,
             ticket=resolve_ticket,
+            authority=authority,
         )
     except ApprovalSafetyError as e:
         return JSONResponse({"detail": e.detail, "code": e.code, **_approval_response(row)}, status_code=e.status_code)
@@ -3458,8 +3937,16 @@ async def resolve_approval(approval_id: str, body: ApprovalResolveIn, request: R
     await _append_http_audit(ctx, "approval_resolved", intent_payload)
     tool = _approval_tool(committing["tool_name"])
     commit = getattr(tool, "commit_approval", None)
+    commit_fence = committing.get("commit_fence")
     if commit is None:
-        failed = await asyncio.to_thread(_APPROVALS.mark_failed, tenant.tenant_id, approval_id, "commit_approval_missing")
+        failed = await asyncio.to_thread(
+            _APPROVALS.mark_failed,
+            tenant.tenant_id,
+            approval_id,
+            "commit_approval_missing",
+            authority=authority,
+            commit_fence=commit_fence,
+        )
         assert failed is not None
         payload = {"decision": "approve", **_approval_response(failed)}
         await record_run_event(ctx, "approval_failed", payload)
@@ -3467,14 +3954,28 @@ async def resolve_approval(approval_id: str, body: ApprovalResolveIn, request: R
         return JSONResponse({"detail": "该工具未实现审批提交", **payload}, status_code=500)
     result = await commit(committing, ctx)
     if result.is_error:
-        failed = await asyncio.to_thread(_APPROVALS.mark_failed, tenant.tenant_id, approval_id, result.content)
+        failed = await asyncio.to_thread(
+            _APPROVALS.mark_failed,
+            tenant.tenant_id,
+            approval_id,
+            result.content,
+            authority=authority,
+            commit_fence=commit_fence,
+        )
         assert failed is not None
         payload = {"decision": "approve", **_approval_response(failed)}
         await record_run_event(ctx, "approval_failed", payload)
         await _append_http_audit(ctx, "approval_failed", payload)
         return JSONResponse({"detail": "approval_commit_failed", **payload}, status_code=500)
 
-    committed = await asyncio.to_thread(_APPROVALS.mark_committed, tenant.tenant_id, approval_id, result.meta)
+    committed = await asyncio.to_thread(
+        _APPROVALS.mark_committed,
+        tenant.tenant_id,
+        approval_id,
+        result.meta,
+        authority=authority,
+        commit_fence=commit_fence,
+    )
     assert committed is not None
     payload = {"decision": "approve", **_approval_response(committed)}
     await record_run_event(ctx, "approval_committed", payload)
@@ -5383,6 +5884,10 @@ async def admin_backup_run(body: BackupRunIn, request: Request):
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
+    _LICENSE_SERVICE.require(
+        "governance.enterprise",
+        operation="http:POST:/v1/admin/backup/run:before_side_effect",
+    )
     report = await asyncio.to_thread(create_backup, CFG)
     await _append_http_audit(
         _admin_ctx(request, ident, tenant, thread_id="http:admin:backup", project="system"),
@@ -5993,6 +6498,85 @@ async def user_agent_profiles(request: Request):
     except TenantPolicyError as e:
         return _tenant_error(e)
     tenant = _tenant_context(ident, request)
+    persistent_instances = None
+    if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        actor = ActorContext(
+            tenant_id=tenant.tenant_id,
+            subject_id=ident.user_id,
+        )
+        try:
+            persistent_instances = await asyncio.to_thread(
+                _COMMUNITY_WORKSPACE_RUNTIME.list_profile_instances,
+                actor,
+            )
+        except Exception as exc:
+            return workspace_error_response(
+                request,
+                exc,
+                operation="agent.profile.list",
+                capability="workspace.read",
+            )
+
+    if persistent_instances is not None:
+        rows = []
+        for instance in persistent_instances:
+            profile = _AGENT_PROFILES.get(instance.profile_key)
+            if (
+                profile is None
+                or profile.project_code != instance.project_id
+            ):
+                return workspace_error_response(
+                    request,
+                    WorkspaceControlError(
+                        "COMMUNITY_AGENT_RUNTIME_REGISTRY_MISMATCH",
+                        "persistent Agent instance is not bound to the runtime catalog",
+                    ),
+                    operation="agent.profile.list",
+                    capability="workspace.read",
+                )
+            if (
+                _explicit_project_query(request) is not None
+                and profile.project_code != str(scope["project"])
+            ):
+                continue
+            item = profile.to_dict()
+            allowed_tools = _allowed_tool_names(
+                ident,
+                profile.project_code,
+                profile.tool_names,
+            )
+            item["available_tool_names"] = allowed_tools
+            item["available_skill_names"] = sorted(
+                _visible_skill_names(ident, profile.project_code, profile)
+            )
+            item["available_extension_packages"] = [
+                package["id"]
+                for package in _visible_package_dicts(
+                    ident,
+                    profile.project_code,
+                    profile,
+                )
+            ]
+            item["available_knowledge_ids"] = (
+                _profile_available_knowledge_ids(ident, tenant, profile)
+            )
+            item["agent_instance_id"] = instance.agent_instance_id
+            item["workspace_id"] = instance.workspace_id
+            item["status"] = instance.status.value
+            item["version"] = instance.version
+            item["enabled"] = instance.status.value == "enabled"
+            item["effective_enabled"] = item["enabled"]
+            item["available"] = item["enabled"]
+            rows.append(item)
+        return JSONResponse(
+            {
+                "data": rows,
+                "authz_source": _AUTHZ_SOURCE,
+                "scope": scope,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     rows = []
     for profile in _AGENT_PROFILES.values():
         if (
@@ -6172,7 +6756,6 @@ async def install_skill_ep(
             if first:  # 空文件
                 return JSONResponse({"detail": "空文件"}, status_code=400)
             async with _SKILLS_LOCK:
-                protected = _builtin_skill_names()  # 快照在锁内取：防未来内置可变时的 TOCTOU
                 install_options = _skill_install_options(project, package_id)
                 proposal = await asyncio.to_thread(
                     _SKILL_SUPPLY_CHAIN.propose,
@@ -7545,7 +8128,7 @@ async def admin_automation_job_action_ep(job_id: str, action: str, body: Automat
         try:
             run = await _scheduler().run_job(tenant.tenant_id, job_id, trigger_type="manual")
         except ValueError as exc:
-            failed_op = _AUTOMATION.complete_operation(operation["operation_id"], status="failed", public_result={"error": str(exc)}, error=str(exc))
+            _AUTOMATION.complete_operation(operation["operation_id"], status="failed", public_result={"error": str(exc)}, error=str(exc))
             return JSONResponse({"detail": str(exc)}, status_code=409)
         completed_op = _AUTOMATION.complete_operation(
             operation["operation_id"],

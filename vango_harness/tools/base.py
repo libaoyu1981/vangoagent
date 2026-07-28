@@ -46,6 +46,12 @@ def get_tool_metadata(tool: object) -> ToolMetadata:
     return ToolMetadata()
 
 
+def has_explicit_tool_metadata(tool: object) -> bool:
+    """Return whether a tool declared trusted metadata instead of using defaults."""
+
+    return isinstance(getattr(tool, "metadata", None), ToolMetadata)
+
+
 @runtime_checkable
 class Tool(Protocol):
     name: str

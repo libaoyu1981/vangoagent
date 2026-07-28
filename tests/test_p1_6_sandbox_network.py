@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import socket
 
-import pytest
 
 from app.mcp.registry import normalize_tool_metadata
 from app.rag.ragflow import RagFlowConfig, RagFlowProviderAdapter

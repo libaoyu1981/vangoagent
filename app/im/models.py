@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 from app.automation.policy import FORBIDDEN_EXEC_KEYS, validate_allowlist
 from vango_harness.secrets.ref import parse_secret_ref

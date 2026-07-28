@@ -11,7 +11,7 @@ def _config(**community):
     return {
         "deployment": {"purpose": "development", "role": "development-test"},
         "community": {
-            "enabled_profile_keys": ["biao", "crm", "erp"],
+            "enabled_profile_keys": ["crm", "erp", "mall"],
             "max_enabled_agent_profiles": 3,
             **community,
         },
@@ -32,20 +32,20 @@ def test_community_service_is_fixed_to_non_production() -> None:
         )
 
 
-def test_community_service_enforces_three_profile_ceiling() -> None:
-    with pytest.raises(ValueError, match="between 1 and 3"):
+def test_community_service_enforces_exact_official_profile_set() -> None:
+    with pytest.raises(ValueError, match="fixed at 3"):
         CommunityService.from_config(_config(max_enabled_agent_profiles=4))
 
-    with pytest.raises(ValueError, match="cannot exceed"):
+    with pytest.raises(ValueError, match="exactly crm, erp, and mall"):
         CommunityService.from_config(
             _config(
-                enabled_profile_keys=["biao", "crm", "erp", "mall"],
+                enabled_profile_keys=["biao", "crm", "erp"],
                 max_enabled_agent_profiles=3,
             )
         )
 
 
-def test_community_service_blocks_a_fourth_profile_and_production() -> None:
+def test_community_service_exposes_only_three_official_profiles() -> None:
     service = CommunityService.from_config(_config())
     profiles = {
         "biao": _Profile("biao", "biao"),
@@ -55,14 +55,16 @@ def test_community_service_blocks_a_fourth_profile_and_production() -> None:
     }
     service.validate_profile_catalog(profiles)
 
-    assert service.is_profile_allowed("biao")
-    assert not service.is_profile_allowed("mall")
+    assert not service.is_profile_allowed("biao")
+    assert service.is_profile_allowed("mall")
     assert service.is_profile_available("mall")
+    assert not service.is_profile_available("biao")
     assert not service.allows("runtime.production")
     assert service.status_public()["commercial_production"] == "not_permitted"
+    assert service.status_public()["limits"]["max_enabled_agent_instances"] == 3
 
     with pytest.raises(CommunityDeniedError) as profile_error:
-        service.require_profile("mall", operation="test.fourth_profile")
+        service.require_profile("biao", operation="test.removed_profile")
     assert profile_error.value.feature == "profile.enabled"
 
     with pytest.raises(CommunityDeniedError) as production_error:

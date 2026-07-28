@@ -5,6 +5,7 @@ from datetime import datetime
 
 from vango_harness.context import RunContext
 from vango_harness.messages import ToolResult
+from vango_harness.tools.base import ToolMetadata
 
 _RELATIVE_TIME_RE = re.compile(
     r"今年|去年|明年|本年|当前|目前|现在|当下|近期|最近|近[一二三四五六七八九十\d]+[天周月年]|"
@@ -43,6 +44,15 @@ def runtime_datetime_context(payload: dict[str, str | int]) -> str:
 
 class ServerDatetimeTool:
     name = "server_datetime"
+    metadata = ToolMetadata(
+        risk_level="low",
+        data_domains=("runtime.datetime",),
+        side_effect="none",
+        requires_approval=False,
+        audit_level="standard",
+        sandbox_profile="none",
+        network_access="none",
+    )
     description = (
         "获取应用服务器当前日期时间、时区、星期和年月日。用户问题包含今年、上月、当前、目前、最近、"
         "近一年等相对时间表达时，先调用本工具再换算日期范围。"

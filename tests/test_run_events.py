@@ -7,7 +7,19 @@ import pytest
 
 from app.persistence.run_event_repo import RunEventRepository
 from app.persistence.sqlite_repo import SqliteRepository
-from vango_harness.context import Identity, RunContext
+from app.workspaces.state_scope import (
+    RUN_EVENT_HASH_VERSION_V2,
+    WORKSPACE_BINDING_REQUIRED,
+    WORKSPACE_STATE_INTEGRITY_ERROR,
+    WORKSPACE_STATE_SCHEMA_NOT_EXPANDED,
+    WorkspaceStateError,
+)
+from vango_harness.context import (
+    Identity,
+    RunContext,
+    TenantContext,
+    _trusted_workspace_run_binding,
+)
 from vango_harness.loop import AgentLoop
 from vango_harness.messages import Message, Role, ToolResult
 from vango_harness.middleware.audit import AuditMiddleware
@@ -31,6 +43,29 @@ def _ctx(tmp_path, run_id="run") -> RunContext:
     ctx.state[SINK_STATE_KEY] = repo
     ctx.state["current_message"] = "hi"
     return ctx
+
+
+def _bound_ctx(*, run_id: str = "run-bound", workspace_id: str = "workspace-a") -> RunContext:
+    binding = _trusted_workspace_run_binding(
+        installation_scope_id="install-01",
+        tenant_id="tenant-a",
+        workspace_id=workspace_id,
+        project_id="crm",
+        profile_key="crm",
+        agent_instance_id=f"agent-{workspace_id}",
+    )
+    return RunContext(
+        run_id=run_id,
+        request_id="req-bound",
+        trace_id="trace-bound",
+        thread_id="thread-bound",
+        tenant_id="tenant-a",
+        tenant=TenantContext(tenant_id="tenant-a", source="authenticated"),
+        identity=Identity(user_id="user-a"),
+        project="crm",
+        workspace_binding=binding,
+        state={"agent_profile": "crm"},
+    )
 
 
 def test_repository_appends_seq_and_reads_by_run(tmp_path):
@@ -59,6 +94,115 @@ def test_repository_appends_seq_and_reads_by_run(tmp_path):
     version = conn.execute("select max(version) from run_event_schema_meta").fetchone()[0]
     conn.close()
     assert version >= 1
+
+
+def test_run_event_strict_append_requires_binding_before_sql(tmp_path):
+    db_path = tmp_path / "trace.db"
+    repo = RunEventRepository(str(db_path), require_workspace_binding=True)
+    ctx = RunContext(
+        run_id="r",
+        thread_id="th",
+        identity=Identity(user_id="u"),
+        project="crm",
+    )
+
+    with pytest.raises(WorkspaceStateError) as caught:
+        repo.append(ctx, "run_started", {"secret": "payload"})
+
+    assert caught.value.code == WORKSPACE_BINDING_REQUIRED
+    with sqlite3.connect(db_path) as connection:
+        assert connection.execute("select count(*) from run_events").fetchone()[0] == 0
+
+
+def test_run_event_bound_v2_hash_body_scope_and_v1_invisibility(tmp_path):
+    db_path = tmp_path / "trace-v2.db"
+    repo = RunEventRepository(str(db_path))
+    ctx = _bound_ctx()
+
+    event = repo.append(ctx, "run_started", {"content": "visible"})
+
+    assert event["hash_version"] == RUN_EVENT_HASH_VERSION_V2
+    assert event["workspace_id"] == "workspace-a"
+    assert event["profile_key"] == "crm"
+    assert event["agent_instance_id"] == "agent-workspace-a"
+    assert event["hash_body"]
+    assert hashlib.sha256(event["hash_body"].encode("utf-8")).hexdigest() == event["hash"]
+    assert repo.list_by_run("tenant-a", "run-bound") == []
+    rows = repo.list_by_run("tenant-a", "run-bound", authority=ctx.require_workspace_binding())
+    assert [row["event_type"] for row in rows] == ["run_started"]
+    assert rows[0]["payload"] == {"content": "visible"}
+
+
+def test_run_event_insert_event_rejects_missing_or_mismatched_v2_materialization(tmp_path):
+    repo = RunEventRepository(str(tmp_path / "trace-insert-v2.db"))
+    event = repo.append(_bound_ctx(), "run_started", {"content": "visible"})
+    missing = dict(event)
+    missing.pop("hash_body")
+
+    with pytest.raises(WorkspaceStateError) as caught:
+        repo.insert_event(missing)
+    assert caught.value.code == WORKSPACE_STATE_INTEGRITY_ERROR
+
+    mismatched = dict(event)
+    mismatched["workspace_id"] = "workspace-other"
+    with pytest.raises(WorkspaceStateError) as mismatch:
+        repo.insert_event(mismatched)
+    assert mismatch.value.code == WORKSPACE_STATE_INTEGRITY_ERROR
+
+
+def test_run_event_v2_hash_body_tamper_is_rejected_on_read(tmp_path):
+    db_path = tmp_path / "trace-tamper.db"
+    repo = RunEventRepository(str(db_path))
+    ctx = _bound_ctx()
+    event = repo.append(ctx, "run_started", {"content": "visible"})
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            "update run_events set hash_body=? where event_id=?",
+            (event["hash_body"].replace("visible", "hidden"), event["event_id"]),
+        )
+
+    with pytest.raises(WorkspaceStateError) as caught:
+        repo.list_by_run("tenant-a", "run-bound", authority=ctx.require_workspace_binding())
+    assert caught.value.code == WORKSPACE_STATE_INTEGRITY_ERROR
+
+
+def test_run_event_wrong_workspace_list_does_not_select_payload(tmp_path, monkeypatch):
+    repo = RunEventRepository(str(tmp_path / "trace-wrong-scope.db"))
+    ctx_a = _bound_ctx(workspace_id="workspace-a")
+    ctx_b = _bound_ctx(workspace_id="workspace-b")
+    repo.append(ctx_a, "run_started", {"secret": "payload"})
+    queries: list[str] = []
+    original_conn = repo._conn
+
+    def traced_conn():
+        connection = original_conn()
+        connection.set_trace_callback(queries.append)
+        return connection
+
+    monkeypatch.setattr(repo, "_conn", traced_conn)
+
+    assert repo.list_by_run("tenant-a", "run-bound", authority=ctx_b.require_workspace_binding()) == []
+    assert not any("payload_json" in query.lower() for query in queries)
+
+
+def test_run_event_reopen_rejects_same_name_fake_v4_trigger(tmp_path):
+    db_path = tmp_path / "trace-fake-trigger.db"
+    RunEventRepository(str(db_path))
+    with sqlite3.connect(db_path) as connection:
+        connection.executescript(
+            """
+            drop trigger trg_run_events_ws_shape_v2_insert;
+            create trigger trg_run_events_ws_shape_v2_insert
+            before insert on run_events begin
+              select 1;
+            end;
+            """
+        )
+
+    with pytest.raises(WorkspaceStateError) as caught:
+        RunEventRepository(str(db_path))
+
+    assert caught.value.code == WORKSPACE_STATE_SCHEMA_NOT_EXPANDED
 
 
 def test_repository_coexists_with_audit_schema_meta(tmp_path):

@@ -36,6 +36,28 @@ def test_production_rejects_in_process_script_tool():
         )
 
 
+def test_community_disables_script_tool_in_every_non_production_purpose():
+    assert (
+        resolve_script_execution_enabled(
+            {},
+            environ={},
+            production_or_public=False,
+            community_edition=True,
+        )
+        is False
+    )
+
+
+def test_community_rejects_explicit_script_enable():
+    with pytest.raises(ScriptExecutionPolicyError, match="community source edition forbids"):
+        resolve_script_execution_enabled(
+            {},
+            environ={"VANGO_RUN_SKILL_SCRIPT_ENABLED": "true"},
+            production_or_public=False,
+            community_edition=True,
+        )
+
+
 def test_unimplemented_executor_always_fails_closed():
     with pytest.raises(ScriptExecutionPolicyError, match="not implemented"):
         resolve_script_execution_enabled(

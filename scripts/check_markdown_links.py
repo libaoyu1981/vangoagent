@@ -26,6 +26,9 @@ GOVERNED_EXPLICIT = {
     ROOT / "web" / "README.md",
     ROOT / "web" / "e2e" / "README.md",
 }
+EXCLUDED_MARKDOWN = {
+    ROOT / "tools" / "community_release" / "templates" / "README.md",
+}
 LINK_RE = re.compile(r"!?\[[^\]\n]*\]\(([^)\n]+)\)")
 REFERENCE_DEFINITION_RE = re.compile(r"^\s{0,3}\[([^\]\n]+)\]:\s*(<[^>\n]+>|\S+)")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -74,6 +77,7 @@ def discover_tracked_markdown(*, include_upstream: bool = False) -> list[Path]:
     markdown = sorted(
         path for path in files if path.suffix.lower() in MARKDOWN_SUFFIXES
     )
+    markdown = [path for path in markdown if path.resolve() not in EXCLUDED_MARKDOWN]
     if include_upstream:
         return markdown
     return [

@@ -15,12 +15,22 @@ from datetime import datetime
 from ..context import RunContext
 from ..messages import Message, Role
 from ..observability.logging import log_extra
+from app.workspaces.state_scope import (
+    WORKSPACE_BINDING_REQUIRED,
+    require_workspace_state_authority,
+    workspace_state_error,
+)
 from .base import Middleware
 
 logger = logging.getLogger(__name__)
 
 
 class AuditMiddleware(Middleware):
+    # Audit is observational and must close the failure chain after an earlier
+    # gate rejects. Ordinary after_agent side effects (for example Memory)
+    # remain skipped on that path.
+    after_agent_on_error = True
+
     def __init__(self, repo=None):
         self.repo = repo
         self._last_hash: str = ""  # repo 缺位时的内存兜底（全局单链）
@@ -46,12 +56,45 @@ class AuditMiddleware(Middleware):
             "pending_approvals": ctx.state.get("pending_approvals", []),
             "authz_shadow_mismatches": ctx.state.get("authz_shadow_mismatches", []),
         }
-        body = json.dumps(fields, ensure_ascii=False, sort_keys=True)
 
         if self.repo is not None:
-            # 原子链式落库（读 prev+算 hash+insert 单事务，防并发分叉）+ to_thread（不阻塞事件循环）
-            h = await asyncio.to_thread(self.repo.append_audit_chained, fields, body)
+            authority = ctx.state.get("workspace_state_authority")
+            if authority is not None and hasattr(self.repo, "append_audit_workspace"):
+                snapshot = require_workspace_state_authority(authority)
+                fields["tenant_id"] = snapshot.tenant_id
+                fields["project"] = snapshot.project_id
+                body = json.dumps(
+                    {
+                        **fields,
+                        "scope_kind": "workspace",
+                        "installation_scope_id": snapshot.installation_scope_id,
+                        "tenant_id": snapshot.tenant_id,
+                        "workspace_id": snapshot.workspace_id,
+                        "profile_key": snapshot.profile_key,
+                        "agent_instance_id": snapshot.agent_instance_id,
+                        "workspace_version": snapshot.workspace_version,
+                        "agent_instance_version": snapshot.agent_instance_version,
+                        "hash_version": "workspace-audit-v2",
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                )
+                h = await asyncio.to_thread(
+                    self.repo.append_audit_workspace,
+                    authority,
+                    fields,
+                    body,
+                )
+            elif bool(getattr(self.repo, "require_workspace_binding", False)):
+                raise workspace_state_error(WORKSPACE_BINDING_REQUIRED)
+            else:
+                body = json.dumps(fields, ensure_ascii=False, sort_keys=True)
+                # 原子链式落库（读 prev+算 hash+insert 单事务，防并发分叉）+ to_thread（不阻塞事件循环）
+                h = await asyncio.to_thread(self.repo.append_audit_chained, fields, body)
         else:
+            body = json.dumps(fields, ensure_ascii=False, sort_keys=True)
             prev = self._last_hash  # 内存兜底：读+写之间无 await，原子
             h = hashlib.sha256((body + prev).encode("utf-8")).hexdigest()
             self._last_hash = h

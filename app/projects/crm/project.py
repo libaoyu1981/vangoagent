@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from app.edition.build import PRODUCT_EDITION
 from app.projects.yudao_biz.db import YudaoMysqlDB
 from app.projects.yudao_biz.tools import CrmMarketingAnalyzeTool
 
@@ -32,5 +33,9 @@ class CrmProject:
         self.default_skill = cfg.get("crm", {}).get("default_skill", "crm-marketing-assistant")
 
     def build_tools(self) -> list:
-        return [CrmMarketingAnalyzeTool(YudaoMysqlDB(self._cfg))]
-
+        return [
+            CrmMarketingAnalyzeTool(
+                YudaoMysqlDB(self._cfg),
+                require_workspace_binding=PRODUCT_EDITION != "enterprise",
+            )
+        ]
