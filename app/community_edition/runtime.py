@@ -87,7 +87,8 @@ _TRUSTED_COMMUNITY_TOOL_NAMES = frozenset(
 )
 _SAFE_HTTP_METHODS = frozenset({"GET", "HEAD"})
 _MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-EDITION_STATUS_PATH = "/v1/edition/status"
+EDITION_STATUS_PATH = "/v1/license/status"
+EDITION_STATUS_COMPATIBILITY_PATHS = ("/v1/edition/status",)
 
 
 def _as_bool(value: Any, *, default: bool = False) -> bool:
@@ -806,7 +807,8 @@ def feature_for_http_request(path: str, method: str) -> str | None:
         "/v1/admin/runs",
         "/v1/admin/secrets/status",
         "/v1/admin/usage",
-        "/v1/edition/status",
+        EDITION_STATUS_PATH,
+        *EDITION_STATUS_COMPATIBILITY_PATHS,
     }
     safe_status_prefixes = (
         "/v1/admin/knowledge/registry/",
@@ -838,7 +840,8 @@ EDITION_REPAIR_PATHS = frozenset(
         "/health",
         "/ready",
         "/metrics",
-        "/v1/edition/status",
+        EDITION_STATUS_PATH,
+        *EDITION_STATUS_COMPATIBILITY_PATHS,
         "/v1/admin/readiness-summary",
         "/v1/admin/config/runtime/status",
         "/v1/admin/doctor/status",

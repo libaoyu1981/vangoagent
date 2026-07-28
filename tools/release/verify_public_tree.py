@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path, PurePosixPath
 
 
 REQUIRED_LEGAL_FILES = (
@@ -76,6 +78,14 @@ TEXT_RULES = {
     "biao-dsn": re.compile(rb"BIAO_PG_DSN|biao\.pg_dsn"),
 }
 
+# Read each release file only once, then use this union as a cheap prefilter
+# before applying the individual rule names used in the final report.  This
+# preserves the fail-closed checks while keeping a large source tree practical
+# to review after local dependency directories have been pruned.
+TEXT_RULE_PREFILTER = re.compile(
+    b"|".join(b"(?:" + pattern.pattern + b")" for pattern in TEXT_RULES.values())
+)
+
 SKIP_SUFFIXES = {
     ".7z",
     ".gif",
@@ -97,6 +107,7 @@ SKIP_SUFFIXES = {
 # Large blobs are not silently trusted. They require an explicit release review
 # instead of forcing the general text detector to read multi-gigabyte dumps.
 MAX_SCANNED_FILE_BYTES = 4 * 1024 * 1024
+MAX_SCAN_WORKERS = 8
 
 # A CycloneDX Node.js inventory can legitimately be much larger than ordinary
 # source files.  Only the three exact SBOM paths below receive this exception;
@@ -113,9 +124,83 @@ EXPORT_MANIFEST_PATH = "release/COMMUNITY-EXPORT-MANIFEST.json"
 SBOM_PROVENANCE_PATH = "release/SBOM-PROVENANCE.json"
 SBOM_PROVENANCE_SCHEMA_VERSION = "community-sbom-provenance-v1"
 
+# These paths are created by normal local development commands and are already
+# excluded by the community exporter.  Ignoring them here keeps the verifier a
+# release-content gate rather than making `uv sync`, pytest or a local runtime
+# startup invalidate an otherwise reviewable checkout.
+LOCAL_CHECKOUT_ARTIFACT_PARTS = frozenset(
+    {
+        ".git",
+        ".hypothesis",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".turbo",
+        ".venv",
+        "__pycache__",
+        "build",
+        "dist",
+        "htmlcov",
+        "node_modules",
+        "target",
+    }
+)
+LOCAL_CHECKOUT_ARTIFACT_ROOT_DIRS = frozenset({"data", "logs", "outputs", "tmp"})
+LOCAL_CHECKOUT_ARTIFACT_WEB_ARCHIVE_SUFFIXES = frozenset(
+    {"dist.zip", "dist.tar", "dist.war"}
+)
+LOCAL_CHECKOUT_ARTIFACT_YUDAO_FLATTENED_POM = ".flattened-pom.xml"
+
 
 def _relative(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
+
+
+def _is_local_checkout_artifact(relative: str) -> bool:
+    parts = PurePosixPath(relative).parts
+    if any(part in LOCAL_CHECKOUT_ARTIFACT_PARTS for part in parts):
+        return True
+    if not parts:
+        return False
+    if parts[0] in LOCAL_CHECKOUT_ARTIFACT_ROOT_DIRS:
+        return True
+    filename = parts[-1]
+    if parts[0] == "web" and (
+        filename in LOCAL_CHECKOUT_ARTIFACT_WEB_ARCHIVE_SUFFIXES
+        or any(
+            filename.endswith(f"-{suffix}")
+            for suffix in LOCAL_CHECKOUT_ARTIFACT_WEB_ARCHIVE_SUFFIXES
+        )
+    ):
+        return True
+    if (
+        len(parts) >= 2
+        and parts[0:2] == ("yudao", "ruoyi-vue-pro")
+        and filename == LOCAL_CHECKOUT_ARTIFACT_YUDAO_FLATTENED_POM
+    ):
+        return True
+    return len(parts) == 1 and parts[0] == ".env"
+
+
+def _release_files(root: Path):
+    """Yield release-content files without descending into local artifacts."""
+
+    for directory, directories, filenames in os.walk(root, topdown=True):
+        current = Path(directory)
+        relative_directory = _relative(root, current) if current != root else ""
+        directories[:] = sorted(
+            name
+            for name in directories
+            if not _is_local_checkout_artifact(
+                f"{relative_directory}/{name}" if relative_directory else name
+            )
+        )
+        for filename in sorted(filenames):
+            path = current / filename
+            relative = _relative(root, path)
+            if _is_local_checkout_artifact(relative):
+                continue
+            yield path, relative
 
 
 def _sha256_file(path: Path) -> str:
@@ -162,6 +247,49 @@ def _validate_sbom(path: Path, relative: str, findings: list[tuple[str, str]]) -
         return
     if not isinstance(document.get("specVersion"), str):
         findings.append(("invalid-cyclonedx-sbom", relative))
+
+
+def _scan_release_file(path: Path, relative: str) -> list[tuple[str, str]]:
+    """Return fail-closed findings for one release-content file.
+
+    Candidate trees contain thousands of small Java and frontend source files.
+    Reading them in a bounded worker pool avoids serial filesystem latency while
+    preserving the exact scan rules and deterministic caller ordering.
+    """
+
+    findings: list[tuple[str, str]] = []
+    if not path.is_file() or path.is_symlink():
+        return findings
+    # The public verifier carries its own forbidden-pattern definitions.
+    # Scanning those literal detector expressions would be a false positive.
+    if relative == "tools/release/verify_public_tree.py":
+        return findings
+    # The export manifest is release evidence and intentionally records
+    # excluded private/community-ineligible paths. It is not executable
+    # product content.
+    if relative in {EXPORT_MANIFEST_PATH, SBOM_PROVENANCE_PATH}:
+        return findings
+    lowered = relative.lower()
+    if any(part in lowered for part in FORBIDDEN_PATH_PARTS):
+        return [("forbidden-private-path", relative)]
+    if relative in SBOM_PATHS:
+        _validate_sbom(path, relative, findings)
+        return findings
+    if path.suffix.lower() in SKIP_SUFFIXES:
+        return findings
+    try:
+        if path.stat().st_size > MAX_SCANNED_FILE_BYTES:
+            return [("oversized-file-needs-explicit-review", relative)]
+        content = path.read_bytes()
+    except OSError:
+        return [("unreadable-file", relative)]
+    if _has_legal_review_marker(relative, content):
+        return [("legal-file-contains-review-marker", relative)]
+    if TEXT_RULE_PREFILTER.search(content):
+        for rule, pattern in TEXT_RULES.items():
+            if pattern.search(content):
+                findings.append((f"forbidden-content:{rule}", relative))
+    return findings
 
 
 def _validate_sbom_provenance(root: Path, findings: list[tuple[str, str]]) -> None:
@@ -222,48 +350,17 @@ def verify(
             _validate_sbom_provenance(root, findings)
     if (root / "RELEASE-BLOCKED.md").exists():
         findings.append(("legal-review-not-complete", "RELEASE-BLOCKED.md"))
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        relative = _relative(root, path)
-        # A local checkout's Git object database is not release content. It is
-        # present in CI after checkout and can contain large binary pack files.
-        if relative == ".git" or relative.startswith(".git/"):
-            continue
-        # The public verifier carries its own forbidden-pattern definitions.
-        # Scanning those literal detector expressions would be a false positive.
-        if relative == "tools/release/verify_public_tree.py":
-            continue
-        # The export manifest is release evidence and intentionally records
-        # excluded private/community-ineligible paths. It is not executable
-        # product content.
-        if relative == EXPORT_MANIFEST_PATH:
-            continue
-        if relative == SBOM_PROVENANCE_PATH:
-            continue
-        lowered = relative.lower()
-        if any(part in lowered for part in FORBIDDEN_PATH_PARTS):
-            findings.append(("forbidden-private-path", relative))
-            continue
-        if relative in SBOM_PATHS:
-            _validate_sbom(path, relative, findings)
-            continue
-        if path.suffix.lower() in SKIP_SUFFIXES:
-            continue
-        if path.stat().st_size > MAX_SCANNED_FILE_BYTES:
-            findings.append(("oversized-file-needs-explicit-review", relative))
-            continue
-        try:
-            content = path.read_bytes()
-        except OSError:
-            findings.append(("unreadable-file", relative))
-            continue
-        if _has_legal_review_marker(relative, content):
-            findings.append(("legal-file-contains-review-marker", relative))
-            continue
-        for rule, pattern in TEXT_RULES.items():
-            if pattern.search(content):
-                findings.append((f"forbidden-content:{rule}", relative))
+    release_files = list(_release_files(root))
+    worker_count = min(
+        MAX_SCAN_WORKERS,
+        max(1, os.cpu_count() or 1),
+        max(1, len(release_files)),
+    )
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        for file_findings in executor.map(
+            lambda item: _scan_release_file(*item), release_files
+        ):
+            findings.extend(file_findings)
     return findings
 
 

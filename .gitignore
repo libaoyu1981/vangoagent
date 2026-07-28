@@ -1,6 +1,10 @@
 .env
 .env.*
 !.env.example
+# These three files are reviewed public Web build inputs, not local credentials.
+!web/apps/web-antd/.env.analyze
+!web/apps/web-antd/.env.development
+!web/apps/web-antd/.env.production
 __pycache__/
 *.py[cod]
 .venv/

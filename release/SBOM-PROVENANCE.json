@@ -1,35 +1,35 @@
 {
   "export_manifest_path": "release/COMMUNITY-EXPORT-MANIFEST.json",
-  "export_manifest_sha256": "sha256:f461b4104bf6ceb0fcc82ca1519be1c671c0552ea77fd4e20a65a02d77023c03",
-  "generated_at_utc": "2026-07-28T02:25:48Z",
-  "generator": "batch06ar-carry-forward-review",
+  "export_manifest_sha256": "sha256:49f5a2667dc3e5c2a19150622058ae80284bac99fcbc4a0f3c713ab83d7c0aa7",
+  "generated_at_utc": "2026-07-28T15:19:44Z",
+  "generator": "dependency-inputs-unchanged-2026-07-28-e488699a",
   "items": {
     "sbom/jvm.cdx.json": {
       "bytes": 2321930,
-      "export_manifest_sha256": "sha256:f461b4104bf6ceb0fcc82ca1519be1c671c0552ea77fd4e20a65a02d77023c03",
-      "generated_at_utc": "2026-07-28T02:25:48Z",
-      "generator": "batch06ar-carry-forward-review",
-      "sha256": "sha256:4076e506f22869002d7e7900cb9cf5b4321391e7728480a0001a7c4d0d2e3ef5",
-      "source_head": "2370d938251de54ee0893ce7963554f42c8453e5"
+      "export_manifest_sha256": "sha256:49f5a2667dc3e5c2a19150622058ae80284bac99fcbc4a0f3c713ab83d7c0aa7",
+      "generated_at_utc": "2026-07-28T15:19:44Z",
+      "generator": "dependency-inputs-unchanged-2026-07-28-e488699a",
+      "sha256": "sha256:fc58eff0c17963d05d5b2ec38fba8c1723813fafd85404488b363cc75bb2ed2a",
+      "source_head": "e488699afd3bc7ea3e75ca39cce4215162c4d16d"
     },
     "sbom/node.cdx.json": {
       "bytes": 19387535,
-      "export_manifest_sha256": "sha256:f461b4104bf6ceb0fcc82ca1519be1c671c0552ea77fd4e20a65a02d77023c03",
-      "generated_at_utc": "2026-07-28T02:25:48Z",
-      "generator": "batch06ar-carry-forward-review",
+      "export_manifest_sha256": "sha256:49f5a2667dc3e5c2a19150622058ae80284bac99fcbc4a0f3c713ab83d7c0aa7",
+      "generated_at_utc": "2026-07-28T15:19:44Z",
+      "generator": "dependency-inputs-unchanged-2026-07-28-e488699a",
       "sha256": "sha256:d10c3096737518ddee7f133c97230531d1c31174531c3bfdf1a50b0009b77d86",
-      "source_head": "2370d938251de54ee0893ce7963554f42c8453e5"
+      "source_head": "e488699afd3bc7ea3e75ca39cce4215162c4d16d"
     },
     "sbom/python.cdx.json": {
       "bytes": 233455,
-      "export_manifest_sha256": "sha256:f461b4104bf6ceb0fcc82ca1519be1c671c0552ea77fd4e20a65a02d77023c03",
-      "generated_at_utc": "2026-07-28T02:25:48Z",
-      "generator": "batch06ar-carry-forward-review",
-      "sha256": "sha256:57a5f9185155ad1212b6b3251245198d7ecd384a817a0b1446d649e08d29552d",
-      "source_head": "2370d938251de54ee0893ce7963554f42c8453e5"
+      "export_manifest_sha256": "sha256:49f5a2667dc3e5c2a19150622058ae80284bac99fcbc4a0f3c713ab83d7c0aa7",
+      "generated_at_utc": "2026-07-28T15:19:44Z",
+      "generator": "dependency-inputs-unchanged-2026-07-28-e488699a",
+      "sha256": "sha256:5e31d686074d0310a689b061f1aa99b7311a658865879f6a10bc5e1dd297e688",
+      "source_head": "e488699afd3bc7ea3e75ca39cce4215162c4d16d"
     }
   },
   "schema_version": "community-sbom-provenance-v1",
-  "source_head": "2370d938251de54ee0893ce7963554f42c8453e5",
+  "source_head": "e488699afd3bc7ea3e75ca39cce4215162c4d16d",
   "source_origin": "https://github.com/libaoyu1981/vangoagentall.git"
 }

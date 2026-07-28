@@ -119,6 +119,7 @@ from app.gateway.tool_permissions import build_tool_permissions
 from app.edition import (
     EDITION_NAME,
     EDITION_REPAIR_PATHS,
+    EDITION_STATUS_COMPATIBILITY_PATHS,
     EditionDeniedError,
     EditionMiddleware,
     EditionService,
@@ -1318,6 +1319,150 @@ def _session_scope_mismatch() -> WorkspaceBindingError:
     return error
 
 
+def _exact_scope_text_matches(supplied: object, expected: object) -> bool:
+    if type(supplied) is not str or type(expected) is not str:
+        return False
+    try:
+        supplied_bytes = supplied.encode("utf-8", errors="strict")
+        expected_bytes = expected.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return False
+    return supplied_bytes == expected_bytes
+
+
+async def _session_repository_call(
+    operation: str,
+    /,
+    *args,
+    tenant_id: str,
+    authority: object | None = None,
+    **kwargs,
+):
+    """Invoke SessionRepository with server-derived Workspace authority only."""
+
+    if authority is not None:
+        authority_scope = require_workspace_state_authority(authority)
+        if not _exact_scope_text_matches(tenant_id, authority_scope.tenant_id):
+            raise _session_scope_mismatch()
+        if "authority" in kwargs and kwargs["authority"] is not authority:
+            raise _session_scope_mismatch()
+        kwargs["authority"] = authority
+        kwargs["tenant_id"] = authority_scope.tenant_id
+    else:
+        kwargs["tenant_id"] = tenant_id
+    repository_call = getattr(_SESSIONS, operation)
+    return await asyncio.to_thread(repository_call, *args, **kwargs)
+
+
+async def _workspace_authority_for_profile(
+    identity: Identity,
+    tenant: TenantContext,
+    *,
+    project_id: str,
+    profile_key: str,
+) -> object:
+    """Resolve one current Agent authority; request selectors never mint scope."""
+
+    authority = await asyncio.to_thread(
+        _COMMUNITY_WORKSPACE_RUNTIME.resolve_enabled_authority,
+        ActorContext(tenant_id=tenant.tenant_id, subject_id=identity.user_id),
+        project_id=project_id,
+        profile_key=profile_key,
+    )
+    authority_scope = require_workspace_state_authority(authority)
+    if (
+        not _exact_scope_text_matches(authority_scope.tenant_id, tenant.tenant_id)
+        or not _exact_scope_text_matches(authority_scope.project_id, project_id)
+        or not _exact_scope_text_matches(authority_scope.profile_key, profile_key)
+    ):
+        raise _session_scope_mismatch()
+    return authority
+
+
+def _workspace_state_binding(authority: object | None) -> object | None:
+    """Return the validated binding proof accepted by scoped repositories."""
+
+    if authority is None:
+        return None
+    return require_workspace_state_authority(authority).binding_proof
+
+
+async def _session_request_scope(
+    request: Request,
+    identity: Identity,
+    tenant: TenantContext,
+    *,
+    explicit_profile: str | None = None,
+) -> tuple[str, object | None]:
+    """Resolve the project and, in Community, its trusted Session authority."""
+
+    project_id = _project_key(request, explicit_profile)
+    if not _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        return project_id, None
+    requested_profile = _profile_key(request, explicit_profile)
+    profile = (
+        _licensed_profile(requested_profile)
+        if requested_profile is not None
+        else _default_profile_for_project(project_id)
+    )
+    if profile is None:
+        raise WorkspaceControlError(
+            "COMMUNITY_AGENT_PROFILE_NOT_ALLOWED",
+            "the requested Community Agent profile is not allowed",
+        )
+    return project_id, await _workspace_authority_for_profile(
+        identity,
+        tenant,
+        project_id=project_id,
+        profile_key=profile.key,
+    )
+
+
+async def _session_conversation_for_identity(
+    conversation_id: str,
+    identity: Identity,
+    tenant: TenantContext,
+) -> tuple[dict | None, object | None]:
+    """Find a conversation only through a currently enabled trusted Agent scope."""
+
+    if not _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        return (
+            await _session_repository_call(
+                "get_conversation",
+                conversation_id,
+                tenant_id=tenant.tenant_id,
+            ),
+            None,
+        )
+
+    actor = ActorContext(tenant_id=tenant.tenant_id, subject_id=identity.user_id)
+    instances = await asyncio.to_thread(
+        _COMMUNITY_WORKSPACE_RUNTIME.list_profile_instances,
+        actor,
+    )
+    for instance in instances:
+        try:
+            authority = await _workspace_authority_for_profile(
+                identity,
+                tenant,
+                project_id=instance.project_id,
+                profile_key=instance.profile_key,
+            )
+        except WorkspaceControlError as exc:
+            if exc.code == "COMMUNITY_AGENT_INSTANCE_DISABLED":
+                continue
+            raise
+        conversation = await _session_repository_call(
+            "get_conversation",
+            conversation_id,
+            tenant_id=tenant.tenant_id,
+            authority=authority,
+        )
+        if conversation is not None:
+            return conversation, authority
+    return None, None
+
+
 async def _session_call(
     ctx: RunContext,
     operation: str,
@@ -1327,18 +1472,13 @@ async def _session_call(
 ):
     """Guard every Community Chat Session access with the trusted run binding."""
 
-    def exact_scope_text_matches(supplied: object, expected: object) -> bool:
-        if type(supplied) is not str or type(expected) is not str:
-            return False
-        try:
-            supplied_bytes = supplied.encode("utf-8", errors="strict")
-            expected_bytes = expected.encode("utf-8", errors="strict")
-        except UnicodeEncodeError:
-            return False
-        return supplied_bytes == expected_bytes
-
+    authority = None
     if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
         scope = ctx.require_workspace_binding(stage="session_gate")
+        authority = ctx.state.get("workspace_state_authority")
+        authority_scope = require_workspace_state_authority(authority)
+        if authority_scope.binding_proof is not scope.binding_proof:
+            raise _session_scope_mismatch()
     else:
         scope = ctx.optional_workspace_binding(stage="session_gate")
     if scope is not None:
@@ -1351,7 +1491,7 @@ async def _session_call(
             ("agent_instance_id", scope.agent_instance_id),
         ):
             if scope_key in kwargs:
-                if not exact_scope_text_matches(kwargs[scope_key], expected):
+                if not _exact_scope_text_matches(kwargs[scope_key], expected):
                     raise _session_scope_mismatch()
                 kwargs[scope_key] = expected
         if (
@@ -1364,8 +1504,13 @@ async def _session_call(
         # Session repositories currently key rows by Tenant. Never trust a
         # duplicated caller value when a runtime binding is available.
         kwargs["tenant_id"] = scope.tenant_id
-    repository_call = getattr(_SESSIONS, operation)
-    return await asyncio.to_thread(repository_call, *args, **kwargs)
+    return await _session_repository_call(
+        operation,
+        *args,
+        tenant_id=kwargs.pop("tenant_id"),
+        authority=authority,
+        **kwargs,
+    )
 
 
 def _tenant_id(identity: Identity, request: Request | None = None) -> str:
@@ -1607,20 +1752,18 @@ async def _record_run_access_integrity_alert(
     ident: Identity,
     tenant,
     descriptor: RunAccessDescriptor,
+    *,
+    authority: object | None = None,
 ) -> bool:
-    trace = _trace_context(request)
-    ctx = RunContext(
-        run_id=str(uuid.uuid4()),
-        request_id=_header_or_uuid(request, "x-request-id"),
-        trace_id=trace.trace_id,
-        thread_id=f"http:run-access:{descriptor.run_id}",
-        tenant_id=tenant.tenant_id,
-        tenant=tenant,
-        identity=ident,
-        project=descriptor.project or "unknown",
-    )
-    _attach_observability(ctx, trace)
     try:
+        ctx = _admin_ctx(
+            request,
+            ident,
+            tenant,
+            thread_id=f"http:run-access:{descriptor.run_id}",
+            project=descriptor.project or "system",
+            authority=authority,
+        )
         await _append_http_audit(
             ctx,
             "run_access_integrity_error",
@@ -1641,6 +1784,46 @@ async def _record_run_access_integrity_alert(
         return False
 
 
+async def _run_event_descriptor_for_identity(
+    ident: Identity,
+    tenant,
+    run_id: str,
+    *,
+    describe_run,
+) -> tuple[dict | None, object | None]:
+    """Find a run only through current, enabled Community Agent scopes."""
+
+    if not _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        return await asyncio.to_thread(describe_run, tenant.tenant_id, run_id), None
+
+    actor = ActorContext(tenant_id=tenant.tenant_id, subject_id=ident.user_id)
+    instances = await asyncio.to_thread(
+        _COMMUNITY_WORKSPACE_RUNTIME.list_profile_instances,
+        actor,
+    )
+    for instance in instances:
+        try:
+            authority = await _workspace_authority_for_profile(
+                ident,
+                tenant,
+                project_id=instance.project_id,
+                profile_key=instance.profile_key,
+            )
+        except WorkspaceControlError as exc:
+            if exc.code == "COMMUNITY_AGENT_INSTANCE_DISABLED":
+                continue
+            raise
+        raw = await asyncio.to_thread(
+            describe_run,
+            tenant.tenant_id,
+            run_id,
+            authority=_workspace_state_binding(authority),
+        )
+        if raw is not None:
+            return raw, authority
+    return None, None
+
+
 async def _authorized_run_descriptor(
     request: Request,
     ident: Identity,
@@ -1649,15 +1832,38 @@ async def _authorized_run_descriptor(
     *,
     project: str | None = None,
     thread_id: str | None = None,
-) -> tuple[RunAccessDescriptor | None, JSONResponse | None]:
+) -> tuple[RunAccessDescriptor | None, object | None, JSONResponse | None]:
     describe_run = require_repository_capability(_RUN_EVENTS, "describe_run")
-    raw = await asyncio.to_thread(describe_run, tenant.tenant_id, run_id)
+    try:
+        raw, authority = await _run_event_descriptor_for_identity(
+            ident,
+            tenant,
+            run_id,
+            describe_run=describe_run,
+        )
+    except WorkspaceControlError as exc:
+        return (
+            None,
+            None,
+            workspace_error_response(
+                request,
+                exc,
+                operation="local.state.read",
+                capability="local.state.read",
+            ),
+        )
     if not raw:
-        return None, JSONResponse({"detail": "run_events_not_found"}, status_code=404)
+        return None, None, JSONResponse({"detail": "run_events_not_found"}, status_code=404)
     descriptor = RunAccessDescriptor.from_mapping(raw)
     if descriptor.integrity_error:
-        recorded = await _record_run_access_integrity_alert(request, ident, tenant, descriptor)
-        return None, _problem_response(
+        recorded = await _record_run_access_integrity_alert(
+            request,
+            ident,
+            tenant,
+            descriptor,
+            authority=authority,
+        )
+        return None, authority, _problem_response(
             409,
             "INTEGRITY_ERROR",
             "Run event scope integrity check failed; the run is quarantined and no event payload was returned.",
@@ -1670,12 +1876,12 @@ async def _authorized_run_descriptor(
             },
         )
     if project and descriptor.project != project:
-        return None, JSONResponse({"detail": "run_project_mismatch"}, status_code=404)
+        return None, authority, JSONResponse({"detail": "run_project_mismatch"}, status_code=404)
     if thread_id and descriptor.thread_id != thread_id:
-        return None, JSONResponse({"detail": "run_not_in_conversation"}, status_code=403)
+        return None, authority, JSONResponse({"detail": "run_not_in_conversation"}, status_code=403)
     if descriptor.owner_user_id != ident.user_id and not (_ADMIN_ROLES & set(ident.roles or [])):
-        return None, JSONResponse({"detail": "forbidden", "content_included": False}, status_code=403)
-    return descriptor, None
+        return None, authority, JSONResponse({"detail": "forbidden", "content_included": False}, status_code=403)
+    return descriptor, authority, None
 
 
 async def _authorized_run_window(
@@ -1687,8 +1893,8 @@ async def _authorized_run_window(
     limit: int = RUN_WINDOW_MAX,
     project: str | None = None,
     thread_id: str | None = None,
-) -> tuple[RunAccessDescriptor | None, list[dict], dict, JSONResponse | None]:
-    descriptor, error = await _authorized_run_descriptor(
+) -> tuple[RunAccessDescriptor | None, list[dict], dict, object | None, JSONResponse | None]:
+    descriptor, authority, error = await _authorized_run_descriptor(
         request,
         ident,
         tenant,
@@ -1697,11 +1903,26 @@ async def _authorized_run_window(
         thread_id=thread_id,
     )
     if error is not None or descriptor is None:
-        return None, [], {}, error
+        return None, [], {}, authority, error
     read_window = require_repository_capability(_RUN_EVENTS, "list_run_window")
     window_limit = bounded_limit(limit, default=RUN_WINDOW_MAX, maximum=RUN_WINDOW_MAX)
-    rows = await asyncio.to_thread(read_window, tenant.tenant_id, run_id, window_limit)
-    return descriptor, rows, fixed_window(window_limit, len(rows), descriptor.event_count), None
+    if authority is None:
+        rows = await asyncio.to_thread(read_window, tenant.tenant_id, run_id, window_limit)
+    else:
+        rows = await asyncio.to_thread(
+            read_window,
+            tenant.tenant_id,
+            run_id,
+            window_limit,
+            authority=_workspace_state_binding(authority),
+        )
+    return (
+        descriptor,
+        rows,
+        fixed_window(window_limit, len(rows), descriptor.event_count),
+        authority,
+        None,
+    )
 
 
 def _admin_ctx(
@@ -1711,8 +1932,24 @@ def _admin_ctx(
     *,
     thread_id: str = "http:admin:control",
     project: str = "system",
+    authority: object | None = None,
 ) -> RunContext:
     trace = _trace_context(request)
+    workspace_binding = None
+    state: dict[str, object] = {}
+    if authority is not None:
+        authority_scope = require_workspace_state_authority(authority)
+        if (
+            not _exact_scope_text_matches(authority_scope.tenant_id, tenant.tenant_id)
+            or not _exact_scope_text_matches(authority_scope.project_id, project)
+        ):
+            raise _session_scope_mismatch()
+        workspace_binding = authority_scope.binding_proof
+        state = {
+            "workspace_state_authority": authority,
+            "profile_key": authority_scope.profile_key,
+            "agent_profile": authority_scope.profile_key,
+        }
     ctx = RunContext(
         run_id=str(uuid.uuid4()),
         request_id=_header_or_uuid(request, "x-request-id"),
@@ -1722,6 +1959,8 @@ def _admin_ctx(
         tenant=tenant,
         identity=ident,
         project=project,
+        workspace_binding=workspace_binding,
+        state=state,
     )
     return _attach_observability(ctx, trace)
 
@@ -2730,7 +2969,7 @@ async def lifespan(app: FastAPI):
             logger.info("persistence pg pool closed")
 
 
-app = FastAPI(title="VangoAgent", version="0.0.1", lifespan=lifespan)
+app = FastAPI(title="VangoAgent", version="0.0.2", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_CORS_ORIGINS,
@@ -2819,6 +3058,21 @@ async def workspace_binding_error(
     )
 
 
+@app.exception_handler(WorkspaceStateError)
+async def workspace_state_error(
+    _: Request,
+    exc: WorkspaceStateError,
+) -> JSONResponse:
+    """Do not expose a raw repository failure when Workspace state rejects access."""
+
+    return _problem_response(
+        503,
+        exc.code.replace("_", " ").title(),
+        "Trusted Workspace state validation failed.",
+        code=exc.code,
+    )
+
+
 class ChatIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -2897,6 +3151,15 @@ async def public_edition_status():
         )
         status["workspace_runtime"] = workspace_status
     return status
+
+
+for _edition_status_compatibility_path in EDITION_STATUS_COMPATIBILITY_PATHS:
+    app.add_api_route(
+        _edition_status_compatibility_path,
+        public_edition_status,
+        methods=["GET"],
+        deprecated=True,
+    )
 
 
 async def _gateway_readiness_status() -> dict:
@@ -3057,9 +3320,39 @@ async def metrics(request: Request, project: str | None = None, limit: int = 100
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
+    try:
+        project_key, _, run_authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            project=project,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
     window = bounded_limit(limit, default=500, maximum=1000)
-    rows = await asyncio.to_thread(_RUN_EVENTS.list_recent, tenant.tenant_id, project=project, limit=window)
-    usage_rows = _USAGE_LEDGER.query(tenant.tenant_id, project=project, limit=window)["rows"]
+    if run_authority is None:
+        rows = await asyncio.to_thread(
+            _RUN_EVENTS.list_recent,
+            tenant.tenant_id,
+            project=project_key,
+            limit=window,
+        )
+    else:
+        rows = await asyncio.to_thread(
+            _RUN_EVENTS.list_recent,
+            tenant.tenant_id,
+            project=project_key,
+            limit=window,
+            authority=_workspace_state_binding(run_authority),
+        )
+    usage_rows = _USAGE_LEDGER.query(tenant.tenant_id, project=project_key, limit=window)["rows"]
     ready_status = await asyncio.to_thread(persistence_readiness, _PERSISTENCE, CFG)
     text = build_metrics_text(rows, usage_rows=usage_rows, readiness_ok=bool(ready_status.get("ok")))
     text += _workspace_binding_metrics_text()
@@ -3145,6 +3438,7 @@ async def chat(body: ChatIn, request: Request):
         project.key,
         operation=f"chat.project_profile:{project.key}",
     )
+    workspace_authority = None
     workspace_binding = None
     if _COMMUNITY_WORKSPACE_RUNTIME.enabled:
         workspace_actor = ActorContext(
@@ -3152,12 +3446,15 @@ async def chat(body: ChatIn, request: Request):
             subject_id=identity.user_id,
         )
         try:
-            workspace_binding = await asyncio.to_thread(
-                _COMMUNITY_WORKSPACE_RUNTIME.resolve_enabled_binding,
+            workspace_authority = await asyncio.to_thread(
+                _COMMUNITY_WORKSPACE_RUNTIME.resolve_enabled_authority,
                 workspace_actor,
                 project_id=project.key,
                 profile_key=profile.key if profile is not None else None,
             )
+            workspace_binding = require_workspace_state_authority(
+                workspace_authority
+            ).binding_proof
         except Exception as exc:
             return workspace_error_response(
                 request,
@@ -3182,6 +3479,8 @@ async def chat(body: ChatIn, request: Request):
             workspace_binding=workspace_binding,
         )
         _attach_observability(ctx, trace)
+        if workspace_authority is not None:
+            ctx.state["workspace_state_authority"] = workspace_authority
         if profile:
             ctx.state["profile_key"] = profile.key
             ctx.state["agent_profile"] = profile.key
@@ -4136,9 +4435,29 @@ async def list_conversations(request: Request, profile_key: str | None = None):
     except TenantPolicyError as e:
         return _tenant_error(e)
     # 按项目过滤：profile_key（query）/X-Vango-Agent-Profile 头 / X-Vango-Project 头，与 chat 同源，互不串台
-    return {"data": await asyncio.to_thread(
-        _SESSIONS.list_conversations, ident.user_id, _project_key(request, profile_key), tenant_id=tenant.tenant_id
-    )}
+    try:
+        project_id, authority = await _session_request_scope(
+            request,
+            ident,
+            tenant,
+            explicit_profile=profile_key,
+        )
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
+    return {
+        "data": await _session_repository_call(
+            "list_conversations",
+            ident.user_id,
+            project_id,
+            tenant_id=tenant.tenant_id,
+            authority=authority,
+        )
+    }
 
 
 @app.get("/v1/conversations/{cid}/messages")
@@ -4150,10 +4469,25 @@ async def get_messages(cid: str, request: Request):
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    conv = await asyncio.to_thread(_SESSIONS.get_conversation, cid, tenant_id=tenant.tenant_id)
+    try:
+        conv, authority = await _session_conversation_for_identity(cid, ident, tenant)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
     if not conv or conv["user_id"] != ident.user_id:
         return JSONResponse({"detail": "无权访问该会话"}, status_code=403)
-    return {"data": await asyncio.to_thread(_SESSIONS.list_messages, cid, tenant_id=tenant.tenant_id)}
+    return {
+        "data": await _session_repository_call(
+            "list_messages",
+            cid,
+            tenant_id=tenant.tenant_id,
+            authority=authority,
+        )
+    }
 
 
 @app.get("/v1/runs/{run_id}/events")
@@ -4165,7 +4499,13 @@ async def get_run_events(run_id: str, request: Request, limit: int = RUN_WINDOW_
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    descriptor, rows, window, error = await _authorized_run_window(request, ident, tenant, run_id, limit=limit)
+    descriptor, rows, window, _, error = await _authorized_run_window(
+        request,
+        ident,
+        tenant,
+        run_id,
+        limit=limit,
+    )
     if error is not None:
         return error
     assert descriptor is not None
@@ -4187,22 +4527,24 @@ async def get_run_evidence(run_id: str, request: Request):
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    descriptor, rows, window, error = await _authorized_run_window(request, ident, tenant, run_id, limit=RUN_WINDOW_MAX)
+    descriptor, rows, window, authority, error = await _authorized_run_window(
+        request,
+        ident,
+        tenant,
+        run_id,
+        limit=RUN_WINDOW_MAX,
+    )
     if error is not None:
         return error
     assert descriptor is not None
-    trace = _trace_context(request)
-    ctx = RunContext(
-        run_id=str(uuid.uuid4()),
-        request_id=_header_or_uuid(request, "x-request-id"),
-        trace_id=trace.trace_id,
+    ctx = _admin_ctx(
+        request,
+        ident,
+        tenant,
         thread_id=str(descriptor.thread_id or f"http:run:{run_id}"),
-        tenant_id=tenant.tenant_id,
-        tenant=tenant,
-        identity=ident,
         project=descriptor.project,
+        authority=authority,
     )
-    _attach_observability(ctx, trace)
     evidence = await _build_evidence_export(ctx, rows)
     evidence["run_access"] = descriptor.public_summary()
     evidence["content_access_policy"] = content_access_policy()
@@ -4288,7 +4630,7 @@ async def _resolve_skill_artifact_for_request(
     rel_path = normalize_artifact_path(path)
     if not safe_skill or not rel_path:
         return None, JSONResponse({"detail": "invalid_artifact_path"}, status_code=400)
-    descriptor, rows, _, error = await _authorized_run_window(
+    descriptor, rows, _, _, error = await _authorized_run_window(
         request,
         ident,
         tenant,
@@ -4410,13 +4752,32 @@ async def inline_skill_artifact(run_id: str, skill: str, path: str, request: Req
     return _artifact_content_closed(target, run_id=run_id, skill=skill)
 
 
-def _background_job_rows(tenant_id: str, job_id: str, *, project: str | None = None, limit: int = 10000) -> list[dict]:
-    rows = _RUN_EVENTS.list_recent(tenant_id, project=project, limit=limit)
+def _background_job_rows(
+    tenant_id: str,
+    job_id: str,
+    *,
+    project: str | None = None,
+    limit: int = 10000,
+    authority: object | None = None,
+) -> list[dict]:
+    kwargs = {"project": project, "limit": limit}
+    if authority is not None:
+        kwargs["authority"] = authority
+    rows = _RUN_EVENTS.list_recent(tenant_id, **kwargs)
     return [row for row in rows if (row.get("payload") or {}).get("job_id") == job_id]
 
 
-def _background_job_group_rows(tenant_id: str, *, project: str | None = None, limit: int = 10000) -> dict[str, list[dict]]:
-    rows = _RUN_EVENTS.list_recent(tenant_id, project=project, limit=limit)
+def _background_job_group_rows(
+    tenant_id: str,
+    *,
+    project: str | None = None,
+    limit: int = 10000,
+    authority: object | None = None,
+) -> dict[str, list[dict]]:
+    kwargs = {"project": project, "limit": limit}
+    if authority is not None:
+        kwargs["authority"] = authority
+    rows = _RUN_EVENTS.list_recent(tenant_id, **kwargs)
     grouped: dict[str, list[dict]] = {}
     for row in rows:
         job_id = (row.get("payload") or {}).get("job_id")
@@ -4482,21 +4843,52 @@ def _background_job_tail(rows: list[dict], stream: str) -> str:
     return "".join(parts)[-4000:]
 
 
-def _background_job_context_from_rows(rows: list[dict]) -> RunContext | None:
+def _background_job_context_from_rows(
+    rows: list[dict],
+    *,
+    authority: object | None = None,
+) -> RunContext | None:
     if not rows:
         return None
     first = rows[0]
     identity = Identity(user_id=str(first.get("user_id") or "system"))
+    workspace_binding = None
+    state: dict[str, object] = {}
+    if authority is not None:
+        scope = require_workspace_state_authority(authority)
+        expected_scope = (
+            ("tenant_id", scope.tenant_id),
+            ("project", scope.project_id),
+            ("profile_key", scope.profile_key),
+            ("installation_scope_id", scope.installation_scope_id),
+            ("workspace_id", scope.workspace_id),
+            ("agent_instance_id", scope.agent_instance_id),
+        )
+        if any(
+            not _exact_scope_text_matches(first.get(key), expected)
+            for key, expected in expected_scope
+        ):
+            return None
+        workspace_binding = scope.binding_proof
+        state = {
+            "workspace_state_authority": authority,
+            "profile_key": scope.profile_key,
+            "agent_profile": scope.profile_key,
+        }
+    tenant_id = str(first.get("tenant_id") or "default")
     ctx = RunContext(
         run_id=str(first.get("run_id") or ""),
         request_id=str(first.get("request_id") or ""),
         trace_id=str(first.get("trace_id") or ""),
         thread_id=str(first.get("thread_id") or ""),
-        tenant_id=str(first.get("tenant_id") or "default"),
+        tenant_id=tenant_id,
+        tenant=TenantContext(tenant_id=tenant_id, source="run_event"),
         identity=identity,
         project=str(first.get("project") or "default"),
+        workspace_binding=workspace_binding,
+        state=state,
     )
-    if first.get("agent_profile"):
+    if first.get("agent_profile") and "agent_profile" not in ctx.state:
         ctx.state["agent_profile"] = first.get("agent_profile")
     return ctx
 
@@ -4519,8 +4911,14 @@ def _should_mark_background_job_interrupted(summary: dict, rows: list[dict], job
     return True, {"age_s": round(age_s, 3), "pid": pid, "pid_alive": pid_alive}
 
 
-def _mark_background_job_interrupted(rows: list[dict], summary: dict, facts: dict) -> None:
-    ctx = _background_job_context_from_rows(rows)
+def _mark_background_job_interrupted(
+    rows: list[dict],
+    summary: dict,
+    facts: dict,
+    *,
+    authority: object | None = None,
+) -> None:
+    ctx = _background_job_context_from_rows(rows, authority=authority)
     if ctx is None:
         return
     first_payload = rows[0].get("payload") or {}
@@ -4551,12 +4949,30 @@ def _mark_background_job_interrupted(rows: list[dict], summary: dict, facts: dic
     _RUN_EVENTS.append(ctx, "background_job_failed", payload)
 
 
-def _reconcile_background_job_rows(tenant_id: str, job_id: str, rows: list[dict], *, project: str | None = None) -> tuple[list[dict], dict]:
+def _reconcile_background_job_rows(
+    tenant_id: str,
+    job_id: str,
+    rows: list[dict],
+    *,
+    project: str | None = None,
+    authority: object | None = None,
+    state_authority: object | None = None,
+) -> tuple[list[dict], dict]:
     summary = _merge_live_job_summary(summarize_job_events(rows), job_id)
     should_mark, facts = _should_mark_background_job_interrupted(summary, rows, job_id)
     if should_mark:
-        _mark_background_job_interrupted(rows, summary, facts)
-        rows = _background_job_rows(tenant_id, job_id, project=project)
+        _mark_background_job_interrupted(
+            rows,
+            summary,
+            facts,
+            authority=state_authority,
+        )
+        rows = _background_job_rows(
+            tenant_id,
+            job_id,
+            project=project,
+            authority=authority,
+        )
         summary = _merge_live_job_summary(summarize_job_events(rows), job_id)
     return rows, summary
 
@@ -4592,7 +5008,29 @@ async def list_background_jobs(request: Request, project: str | None = None, lim
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    grouped = await asyncio.to_thread(_background_job_group_rows, tenant.tenant_id, project=project)
+    try:
+        project_key, _, authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            project=project,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
+    run_event_authority = _workspace_state_binding(authority)
+    grouped = await asyncio.to_thread(
+        _background_job_group_rows,
+        tenant.tenant_id,
+        project=project_key,
+        authority=run_event_authority,
+    )
     items: list[dict] = []
     for job_id, rows in grouped.items():
         rows, summary = await asyncio.to_thread(
@@ -4600,21 +5038,24 @@ async def list_background_jobs(request: Request, project: str | None = None, lim
             tenant.tenant_id,
             job_id,
             rows,
-            project=project,
+            project=project_key,
+            authority=run_event_authority,
+            state_authority=authority,
         )
         if _job_forbidden(summary, ident):
             continue
         summary.pop("events", None)
         items.append(summary)
-    for live in BACKGROUND_JOBS.list_live():
-        if live.job_id in grouped:
-            continue
-        summary = _merge_live_job_summary({}, live.job_id)
-        if summary.get("tenant_id") != tenant.tenant_id or _job_forbidden(summary, ident):
-            continue
-        if project and summary.get("project") != project:
-            continue
-        items.append(summary)
+    if not _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        for live in BACKGROUND_JOBS.list_live():
+            if live.job_id in grouped:
+                continue
+            summary = _merge_live_job_summary({}, live.job_id)
+            if summary.get("tenant_id") != tenant.tenant_id or _job_forbidden(summary, ident):
+                continue
+            if project_key and summary.get("project") != project_key:
+                continue
+            items.append(summary)
     items.sort(key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""), reverse=True)
     limit = max(1, min(int(limit or 50), 200))
     return {"data": items[:limit]}
@@ -4629,13 +5070,38 @@ async def get_background_job(job_id: str, request: Request, project: str | None 
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    rows = await asyncio.to_thread(_background_job_rows, tenant.tenant_id, job_id, project=project)
+    try:
+        project_key, _, authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            project=project,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
+    run_event_authority = _workspace_state_binding(authority)
+    rows = await asyncio.to_thread(
+        _background_job_rows,
+        tenant.tenant_id,
+        job_id,
+        project=project_key,
+        authority=run_event_authority,
+    )
     rows, summary = await asyncio.to_thread(
         _reconcile_background_job_rows,
         tenant.tenant_id,
         job_id,
         rows,
-        project=project,
+        project=project_key,
+        authority=run_event_authority,
+        state_authority=authority,
     )
     if not summary or summary.get("tenant_id") != tenant.tenant_id:
         return JSONResponse({"detail": "background_job_not_found"}, status_code=404)
@@ -4653,12 +5119,38 @@ async def cancel_background_job(job_id: str, request: Request):
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    rows = await asyncio.to_thread(_background_job_rows, tenant.tenant_id, job_id)
+    try:
+        project_key, _, authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.write",
+            capability="local.state.write",
+        )
+    run_event_authority = _workspace_state_binding(authority)
+    job_project = project_key if authority is not None else None
+    rows = await asyncio.to_thread(
+        _background_job_rows,
+        tenant.tenant_id,
+        job_id,
+        project=job_project,
+        authority=run_event_authority,
+    )
     rows, summary = await asyncio.to_thread(
         _reconcile_background_job_rows,
         tenant.tenant_id,
         job_id,
         rows,
+        project=job_project,
+        authority=run_event_authority,
+        state_authority=authority,
     )
     if not summary or summary.get("tenant_id") != tenant.tenant_id:
         return JSONResponse({"detail": "background_job_not_found"}, status_code=404)
@@ -4667,7 +5159,13 @@ async def cancel_background_job(job_id: str, request: Request):
     result = await BACKGROUND_JOBS.cancel(job_id, reason=f"requested_by:{ident.user_id}")
     if not result.get("ok"):
         return JSONResponse({"ok": False, "detail": result.get("reason") or "job_not_running", "job": summary}, status_code=409)
-    rows = await asyncio.to_thread(_background_job_rows, tenant.tenant_id, job_id)
+    rows = await asyncio.to_thread(
+        _background_job_rows,
+        tenant.tenant_id,
+        job_id,
+        project=job_project,
+        authority=run_event_authority,
+    )
     return {"ok": True, "data": _merge_live_job_summary(summarize_job_events(rows), job_id)}
 
 
@@ -4680,11 +5178,28 @@ async def get_conversation_events(cid: str, request: Request, limit: int = 500):
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    conv = await asyncio.to_thread(_SESSIONS.get_conversation, cid, tenant_id=tenant.tenant_id)
+    try:
+        conv, authority = await _session_conversation_for_identity(cid, ident, tenant)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
     if not conv or conv["user_id"] != ident.user_id:
         return JSONResponse({"detail": "无权访问该会话"}, status_code=403)
     window = bounded_limit(limit, default=500, maximum=500)
-    rows = await asyncio.to_thread(_RUN_EVENTS.list_by_thread, tenant.tenant_id, cid, window)
+    if authority is None:
+        rows = await asyncio.to_thread(_RUN_EVENTS.list_by_thread, tenant.tenant_id, cid, window)
+    else:
+        rows = await asyncio.to_thread(
+            _RUN_EVENTS.list_by_thread,
+            tenant.tenant_id,
+            cid,
+            window,
+            authority=_workspace_state_binding(authority),
+        )
     return {
         "data": [public_run_event_descriptor(row) for row in rows],
         "window": {"limit": window, "returned": len(rows), "truncated": len(rows) == window},
@@ -4700,12 +5215,20 @@ async def get_conversation_evidence(cid: str, request: Request, limit: int = 100
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    conv = await asyncio.to_thread(_SESSIONS.get_conversation, cid, tenant_id=tenant.tenant_id)
+    try:
+        conv, authority = await _session_conversation_for_identity(cid, ident, tenant)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
     if not conv or conv["user_id"] != ident.user_id:
         return JSONResponse({"detail": "forbidden"}, status_code=403)
     if run_id:
         project_key = str(conv.get("project") or _project_key(request))
-        descriptor, rows, window, error = await _authorized_run_window(
+        descriptor, rows, window, run_authority, error = await _authorized_run_window(
             request,
             ident,
             tenant,
@@ -4717,26 +5240,33 @@ async def get_conversation_evidence(cid: str, request: Request, limit: int = 100
         if error is not None:
             return error
     else:
-        rows = await asyncio.to_thread(
-            _RUN_EVENTS.list_by_thread,
-            tenant.tenant_id,
-            cid,
-            bounded_limit(limit, default=500, maximum=500),
-        )
-        window = fixed_window(bounded_limit(limit, default=500, maximum=500), len(rows), len(rows))
+        window_limit = bounded_limit(limit, default=500, maximum=500)
+        if authority is None:
+            rows = await asyncio.to_thread(
+                _RUN_EVENTS.list_by_thread,
+                tenant.tenant_id,
+                cid,
+                window_limit,
+            )
+        else:
+            rows = await asyncio.to_thread(
+                _RUN_EVENTS.list_by_thread,
+                tenant.tenant_id,
+                cid,
+                window_limit,
+                authority=_workspace_state_binding(authority),
+            )
+        window = fixed_window(window_limit, len(rows), len(rows))
         descriptor = None
-    trace = _trace_context(request)
-    ctx = RunContext(
-        run_id=str(uuid.uuid4()),
-        request_id=_header_or_uuid(request, "x-request-id"),
-        trace_id=trace.trace_id,
+        run_authority = authority
+    ctx = _admin_ctx(
+        request,
+        ident,
+        tenant,
         thread_id=cid,
-        tenant_id=tenant.tenant_id,
-        tenant=tenant,
-        identity=ident,
         project=str(conv.get("project") or _project_key(request)),
+        authority=run_authority,
     )
-    _attach_observability(ctx, trace)
     evidence = await _build_evidence_export(ctx, rows)
     evidence["content_access_policy"] = content_access_policy()
     evidence["window"] = window
@@ -4754,13 +5284,33 @@ async def update_conversation(cid: str, body: ConvIn, request: Request):
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    conv = await asyncio.to_thread(_SESSIONS.get_conversation, cid, tenant_id=tenant.tenant_id)
+    try:
+        conv, authority = await _session_conversation_for_identity(cid, ident, tenant)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.write",
+            capability="local.state.write",
+        )
     if not conv or conv["user_id"] != ident.user_id:
         return JSONResponse({"detail": "无权访问该会话"}, status_code=403)
     if body.title is not None:
-        await asyncio.to_thread(_SESSIONS.rename_conversation, cid, body.title or "新会话", tenant_id=tenant.tenant_id)
+        await _session_repository_call(
+            "rename_conversation",
+            cid,
+            body.title or "新会话",
+            tenant_id=tenant.tenant_id,
+            authority=authority,
+        )
     if body.pinned is not None:
-        await asyncio.to_thread(_SESSIONS.set_pinned, cid, body.pinned, tenant_id=tenant.tenant_id)
+        await _session_repository_call(
+            "set_pinned",
+            cid,
+            body.pinned,
+            tenant_id=tenant.tenant_id,
+            authority=authority,
+        )
     return {"ok": True}
 
 
@@ -4773,10 +5323,23 @@ async def clear_conversation_history(cid: str, request: Request):
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    conv = await asyncio.to_thread(_SESSIONS.get_conversation, cid, tenant_id=tenant.tenant_id)
+    try:
+        conv, authority = await _session_conversation_for_identity(cid, ident, tenant)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.write",
+            capability="local.state.write",
+        )
     if not conv or conv["user_id"] != ident.user_id:
         return JSONResponse({"detail": "无权访问该会话"}, status_code=403)
-    cleared = await asyncio.to_thread(_SESSIONS.clear_conversation_history, cid, tenant_id=tenant.tenant_id)
+    cleared = await _session_repository_call(
+        "clear_conversation_history",
+        cid,
+        tenant_id=tenant.tenant_id,
+        authority=authority,
+    )
     return {"ok": True, "data": {"cleared": cleared}}
 
 
@@ -4798,11 +5361,19 @@ async def submit_feedback(cid: str, body: FeedbackIn, request: Request):
         return _tenant_error(e)
     if body.rating not in ("up", "down"):
         return JSONResponse({"detail": "rating 仅支持 up/down"}, status_code=400)
-    conv = await asyncio.to_thread(_SESSIONS.get_conversation, cid, tenant_id=tenant.tenant_id)
+    try:
+        conv, authority = await _session_conversation_for_identity(cid, ident, tenant)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.write",
+            capability="local.state.write",
+        )
     if not conv or conv["user_id"] != ident.user_id:
         return JSONResponse({"detail": "无权访问该会话"}, status_code=403)
-    result = await asyncio.to_thread(
-        _SESSIONS.upsert_feedback,
+    result = await _session_repository_call(
+        "upsert_feedback",
         cid,
         body.message_ts,
         body.rating,
@@ -4810,6 +5381,7 @@ async def submit_feedback(cid: str, body: FeedbackIn, request: Request):
         note=body.note,
         user_id=ident.user_id,
         tenant_id=tenant.tenant_id,
+        authority=authority,
     )
     return {"ok": True, "data": result}
 
@@ -4823,10 +5395,23 @@ async def get_feedback(cid: str, request: Request):
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    conv = await asyncio.to_thread(_SESSIONS.get_conversation, cid, tenant_id=tenant.tenant_id)
+    try:
+        conv, authority = await _session_conversation_for_identity(cid, ident, tenant)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
     if not conv or conv["user_id"] != ident.user_id:
         return JSONResponse({"detail": "无权访问该会话"}, status_code=403)
-    rows = await asyncio.to_thread(_SESSIONS.list_feedback, cid, tenant_id=tenant.tenant_id)
+    rows = await _session_repository_call(
+        "list_feedback",
+        cid,
+        tenant_id=tenant.tenant_id,
+        authority=authority,
+    )
     return {"data": rows}
 
 
@@ -4839,10 +5424,23 @@ async def delete_conversation(cid: str, request: Request):
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    conv = await asyncio.to_thread(_SESSIONS.get_conversation, cid, tenant_id=tenant.tenant_id)
+    try:
+        conv, authority = await _session_conversation_for_identity(cid, ident, tenant)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.write",
+            capability="local.state.write",
+        )
     if not conv or conv["user_id"] != ident.user_id:
         return JSONResponse({"detail": "无权访问该会话"}, status_code=403)
-    await asyncio.to_thread(_SESSIONS.delete_conversation, cid, tenant_id=tenant.tenant_id)
+    await _session_repository_call(
+        "delete_conversation",
+        cid,
+        tenant_id=tenant.tenant_id,
+        authority=authority,
+    )
     return {"ok": True}
 
 
@@ -5749,14 +6347,45 @@ async def admin_observability_summary(
         scope = _control_plane_read_scope(request, ident, project=project, profile_applicable=False)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    tenant_id = str(scope["tenant_id"])
-    project_key = str(scope["project"])
-    rows = await asyncio.to_thread(
-        _RUN_EVENTS.list_recent,
-        tenant_id,
-        project=project_key,
-        limit=limit,
-    )
+    tenant = _tenant_context(ident, request)
+    try:
+        project_key, effective_profile_key, run_authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            project=project,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
+    tenant_id = tenant.tenant_id
+    scope = {
+        **scope,
+        "project": project_key,
+        "profile_key": effective_profile_key,
+        "profile_scope": "exact" if effective_profile_key else scope["profile_scope"],
+    }
+    if run_authority is None:
+        rows = await asyncio.to_thread(
+            _RUN_EVENTS.list_recent,
+            tenant_id,
+            project=project_key,
+            limit=limit,
+        )
+    else:
+        rows = await asyncio.to_thread(
+            _RUN_EVENTS.list_recent,
+            tenant_id,
+            project=project_key,
+            limit=limit,
+            authority=_workspace_state_binding(run_authority),
+        )
     return {
         "data": {
             "tenant_id": tenant_id,
@@ -5924,19 +6553,42 @@ async def admin_runs(
         scope = _control_plane_read_scope(request, ident, project=project, profile_applicable=False)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    tenant_id = str(scope["tenant_id"])
-    project_key = str(scope["project"])
+    tenant = _tenant_context(ident, request)
+    try:
+        project_key, effective_profile_key, run_authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            project=project,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
+    tenant_id = tenant.tenant_id
+    scope = {
+        **scope,
+        "project": project_key,
+        "profile_key": effective_profile_key,
+        "profile_scope": "exact" if effective_profile_key else scope["profile_scope"],
+    }
     list_run_summaries = require_repository_capability(_RUN_EVENTS, "list_run_summaries")
-    rows = await asyncio.to_thread(
-        list_run_summaries,
-        tenant_id,
-        project=project_key,
-        user_id=user,
-        event_type=event_type,
-        run_id=run_id,
-        thread_id=thread_id,
-        limit=limit,
-    )
+    list_kwargs = {
+        "project": project_key,
+        "user_id": user,
+        "event_type": event_type,
+        "run_id": run_id,
+        "thread_id": thread_id,
+        "limit": limit,
+    }
+    if run_authority is not None:
+        list_kwargs["authority"] = _workspace_state_binding(run_authority)
+    rows = await asyncio.to_thread(list_run_summaries, tenant_id, **list_kwargs)
     return {
         "data": rows,
         "scope": scope,
@@ -5970,8 +6622,29 @@ async def admin_doctor_status(
     except TenantPolicyError as e:
         return _tenant_error(e)
     tenant = _tenant_context(ident, request)
-    project_key = str(scope["project"])
-    effective_profile_key = scope["profile_key"]
+    try:
+        project_key, effective_profile_key, memory_authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            project=project,
+            profile_key=profile_key,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
+    scope = {
+        **scope,
+        "project": project_key,
+        "profile_key": effective_profile_key,
+        "profile_scope": "exact" if effective_profile_key else scope["profile_scope"],
+    }
 
     ready_status = await asyncio.to_thread(persistence_readiness, _PERSISTENCE, CFG)
     audit_verification = await asyncio.to_thread(_REPO.verify_chain)
@@ -5993,6 +6666,7 @@ async def admin_doctor_status(
         tenant_id=tenant.tenant_id,
         project=project_key,
         limit=200,
+        authority=memory_authority,
     )
     memory_governance = {
         "summary": _memory_summary(memory_pending),
@@ -6157,8 +6831,29 @@ async def admin_control_plane_status(
     except TenantPolicyError as e:
         return _tenant_error(e)
     tenant = _tenant_context(ident, request)
-    project_key = str(scope["project"])
-    effective_profile_key = scope["profile_key"]
+    try:
+        project_key, effective_profile_key, memory_authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            project=project,
+            profile_key=profile_key,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
+    scope = {
+        **scope,
+        "project": project_key,
+        "profile_key": effective_profile_key,
+        "profile_scope": "exact" if effective_profile_key else scope["profile_scope"],
+    }
     approvals = await asyncio.to_thread(_APPROVALS.status_counts, tenant.tenant_id, project=project_key)
     secrets = _secret_status_data()["summary"]
     profiles = list_agent_profiles(_AGENT_PROFILES, include_disabled=True)
@@ -6178,12 +6873,14 @@ async def admin_control_plane_status(
         tenant_id=tenant.tenant_id,
         profile_key=effective_profile_key,
         limit=200,
+        authority=memory_authority,
     )
     memory_pending = await asyncio.to_thread(
         _MEMORY.review_queue,
         tenant_id=tenant.tenant_id,
         project=project_key,
         limit=200,
+        authority=memory_authority,
     )
     memory_governance = {
         "summary": _memory_summary(memory_rows),
@@ -6195,6 +6892,7 @@ async def admin_control_plane_status(
         tenant.tenant_id,
         project=project_key,
         limit=500,
+        authority=_workspace_state_binding(memory_authority),
     )
     observability = build_observability_summary(observability_rows)
     usage = await asyncio.to_thread(
@@ -7181,6 +7879,91 @@ def _memory_resolve_scope(
     return project_key, profile.key if profile else None
 
 
+async def _workspace_request_scope(
+    request: Request,
+    ident: Identity,
+    tenant,
+    *,
+    project: str | None = None,
+    profile_key: str | None = None,
+) -> tuple[str, str | None, object | None]:
+    """Resolve a request namespace and its trusted Community authority."""
+
+    project_key, effective_profile = _memory_resolve_scope(
+        request,
+        project=project,
+        profile_key=profile_key,
+    )
+    if not _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        return project_key, effective_profile, None
+    profile = (
+        _licensed_profile(effective_profile)
+        if effective_profile is not None
+        else _default_profile_for_project(project_key)
+    )
+    if profile is None:
+        raise WorkspaceControlError(
+            "COMMUNITY_AGENT_PROFILE_NOT_ALLOWED",
+            "the requested Community Agent profile is not allowed",
+        )
+    authority = await _workspace_authority_for_profile(
+        ident,
+        tenant,
+        project_id=project_key,
+        profile_key=profile.key,
+    )
+    return project_key, profile.key, authority
+
+
+async def _memory_row_for_identity(
+    *,
+    ident: Identity,
+    tenant,
+    user_id: str,
+    mem_id: int,
+) -> tuple[dict | None, object | None]:
+    """Find a memory only through each enabled, trusted Community profile."""
+
+    if not _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+        return (
+            await asyncio.to_thread(
+                _MEMORY.get,
+                user_id,
+                mem_id,
+                tenant_id=tenant.tenant_id,
+            ),
+            None,
+        )
+
+    actor = ActorContext(tenant_id=tenant.tenant_id, subject_id=ident.user_id)
+    instances = await asyncio.to_thread(
+        _COMMUNITY_WORKSPACE_RUNTIME.list_profile_instances,
+        actor,
+    )
+    for instance in instances:
+        try:
+            authority = await _workspace_authority_for_profile(
+                ident,
+                tenant,
+                project_id=instance.project_id,
+                profile_key=instance.profile_key,
+            )
+        except WorkspaceControlError as exc:
+            if exc.code == "COMMUNITY_AGENT_INSTANCE_DISABLED":
+                continue
+            raise
+        row = await asyncio.to_thread(
+            _MEMORY.get,
+            user_id,
+            mem_id,
+            tenant_id=tenant.tenant_id,
+            authority=authority,
+        )
+        if row is not None:
+            return row, authority
+    return None, None
+
+
 def _redacted_memory_row(row: dict, *, include_content: bool = False) -> dict:
     content = str(row.get("content") or "")
     public = {
@@ -7244,7 +8027,7 @@ async def _memory_scoped_row(
     mem_id: int,
     project: str | None = None,
     profile_key: str | None = None,
-) -> tuple[dict | None, JSONResponse | None, str, str | None]:
+) -> tuple[dict | None, JSONResponse | None, str, str | None, object | None]:
     selector_explicit = bool(
         project
         or profile_key
@@ -7254,10 +8037,63 @@ async def _memory_scoped_row(
     try:
         project_key, effective_profile = _memory_resolve_scope(request, project=project, profile_key=profile_key)
     except ScopeResolutionError as exc:
-        return None, _memory_scope_error(exc), "", None
-    row = await asyncio.to_thread(_MEMORY.get, user_id, mem_id, tenant_id=tenant.tenant_id)
+        return None, _memory_scope_error(exc), "", None, None
+    authority = None
+    try:
+        if _COMMUNITY_WORKSPACE_RUNTIME.enabled and not selector_explicit:
+            row, authority = await _memory_row_for_identity(
+                ident=ident,
+                tenant=tenant,
+                user_id=user_id,
+                mem_id=mem_id,
+            )
+            if authority is not None:
+                authority_scope = require_workspace_state_authority(authority)
+                project_key = authority_scope.project_id
+                effective_profile = authority_scope.profile_key
+        elif _COMMUNITY_WORKSPACE_RUNTIME.enabled:
+            project_key, effective_profile, authority = await _workspace_request_scope(
+                request,
+                ident,
+                tenant,
+                project=project,
+                profile_key=profile_key,
+            )
+            row = await asyncio.to_thread(
+                _MEMORY.get,
+                user_id,
+                mem_id,
+                tenant_id=tenant.tenant_id,
+                authority=authority,
+            )
+        else:
+            row, authority = await _memory_row_for_identity(
+                ident=ident,
+                tenant=tenant,
+                user_id=user_id,
+                mem_id=mem_id,
+            )
+    except WorkspaceControlError as exc:
+        return (
+            None,
+            workspace_error_response(
+                request,
+                exc,
+                operation="local.state.read",
+                capability="local.state.read",
+            ),
+            project_key,
+            effective_profile,
+            None,
+        )
     if row is None:
-        return None, JSONResponse({"detail": "memory_not_found"}, status_code=404), project_key, effective_profile
+        return (
+            None,
+            JSONResponse({"detail": "memory_not_found"}, status_code=404),
+            project_key,
+            effective_profile,
+            authority,
+        )
     row_project = str(row.get("project") or "")
     if not row_project:
         return None, JSONResponse(
@@ -7269,16 +8105,28 @@ async def _memory_scoped_row(
                 "scope": {"tenant_id": tenant.tenant_id, "project": project_key, "profile_key": effective_profile},
             },
             status_code=409,
-        ), project_key, effective_profile
-    if not selector_explicit:
+        ), project_key, effective_profile, authority
+    if not selector_explicit and authority is None:
         project_key = row_project
         effective_profile = str(row.get("profile_key") or "") or None
     if row_project != project_key:
-        return None, JSONResponse({"detail": "memory_not_found"}, status_code=404), project_key, effective_profile
+        return (
+            None,
+            JSONResponse({"detail": "memory_not_found"}, status_code=404),
+            project_key,
+            effective_profile,
+            authority,
+        )
     row_profile = str(row.get("profile_key") or "")
     if effective_profile and row_profile and row_profile != effective_profile:
-        return None, JSONResponse({"detail": "memory_not_found"}, status_code=404), project_key, effective_profile
-    return row, None, project_key, effective_profile
+        return (
+            None,
+            JSONResponse({"detail": "memory_not_found"}, status_code=404),
+            project_key,
+            effective_profile,
+            authority,
+        )
+    return row, None, project_key, effective_profile, authority
 
 
 @app.get("/v1/memories")
@@ -7291,9 +8139,21 @@ async def list_memories_ep(request: Request, profile_key: str | None = None, q: 
     except TenantPolicyError as e:
         return _tenant_error(e)
     try:
-        project, effective_profile = _memory_resolve_scope(request, profile_key=profile_key)
-    except ScopeResolutionError as e:
-        return _memory_scope_error(e)
+        project, effective_profile, authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            profile_key=profile_key,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
     if q:
         rows = await asyncio.to_thread(
             _MEMORY.search_text,
@@ -7302,6 +8162,7 @@ async def list_memories_ep(request: Request, profile_key: str | None = None, q: 
             q,
             tenant_id=tenant.tenant_id,
             profile_key=effective_profile,
+            authority=authority,
         )
     else:
         rows = await asyncio.to_thread(
@@ -7310,6 +8171,7 @@ async def list_memories_ep(request: Request, profile_key: str | None = None, q: 
             project,
             tenant_id=tenant.tenant_id,
             profile_key=effective_profile,
+            authority=authority,
         )
     return {"data": _redacted_memory_rows(rows), "summary": _memory_summary(rows), "policy": _memory_policy(), "scope": {"tenant_id": tenant.tenant_id, "project": project, "profile_key": effective_profile}}
 
@@ -7326,9 +8188,21 @@ async def add_memory_ep(body: MemoryIn, request: Request, profile_key: str | Non
     if not body.content or not body.content.strip():
         return JSONResponse({"detail": "content cannot be empty"}, status_code=400)
     try:
-        project, effective_profile = _memory_resolve_scope(request, profile_key=body.profile_key or profile_key)
-    except ScopeResolutionError as e:
-        return _memory_scope_error(e)
+        project, effective_profile, authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            profile_key=body.profile_key or profile_key,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.write",
+            capability="local.state.write",
+        )
     scan = scan_memory_content(body.content)
     safe_content = str(scan.get("sanitized_content") or body.content)
     emb = (await _EMB.embed([safe_content]))[0]
@@ -7360,9 +8234,17 @@ async def add_memory_ep(body: MemoryIn, request: Request, profile_key: str | Non
         embedding_version=_memory_policy().get("embedding_version") or "legacy",
         dedupe_key=dedupe_key(tenant.tenant_id, ident.user_id, project, effective_profile, safe_content),
         threat_scan=scan,
+        authority=authority,
     )
     await _append_http_audit(
-        _admin_ctx(request, ident, tenant, thread_id="http:memory", project=project),
+        _admin_ctx(
+            request,
+            ident,
+            tenant,
+            thread_id="http:memory",
+            project=project,
+            authority=authority,
+        ),
         "memory_candidate_proposed" if status == "pending_review" else "memory_approved",
         {
             "memory_name": name,
@@ -7386,7 +8268,7 @@ async def delete_memory_ep(mem_id: int, request: Request):
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    row, error, project, effective_profile = await _memory_scoped_row(
+    row, error, project, effective_profile, authority = await _memory_scoped_row(
         request=request,
         ident=ident,
         tenant=tenant,
@@ -7402,10 +8284,18 @@ async def delete_memory_ep(mem_id: int, request: Request):
         tenant_id=tenant.tenant_id,
         actor=ident.user_id,
         reason="user_delete",
+        authority=authority,
     )
     if ok:
         await _append_http_audit(
-            _admin_ctx(request, ident, tenant, thread_id="http:memory", project=project),
+            _admin_ctx(
+                request,
+                ident,
+                tenant,
+                thread_id="http:memory",
+                project=project,
+                authority=authority,
+            ),
             "memory_deleted",
             {"memory_id": mem_id, "actor": ident.user_id, "project": project, "profile_key": effective_profile or (row or {}).get("profile_key"), "content_included": False},
             trace=True,
@@ -7423,13 +8313,38 @@ async def export_memories_ep(request: Request, profile_key: str | None = None):
     except TenantPolicyError as e:
         return _tenant_error(e)
     try:
-        project, effective_profile = _memory_resolve_scope(request, profile_key=profile_key)
-    except ScopeResolutionError as e:
-        return _memory_scope_error(e)
-    payload = await asyncio.to_thread(_MEMORY.export_user, ident.user_id, project, tenant_id=tenant.tenant_id)
+        project, effective_profile, authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            profile_key=profile_key,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
+    payload = await asyncio.to_thread(
+        _MEMORY.export_user,
+        ident.user_id,
+        project,
+        tenant_id=tenant.tenant_id,
+        authority=authority,
+    )
     public_payload = _memory_metadata_export(payload)
     await _append_http_audit(
-        _admin_ctx(request, ident, tenant, thread_id="http:memory", project=project),
+        _admin_ctx(
+            request,
+            ident,
+            tenant,
+            thread_id="http:memory",
+            project=project,
+            authority=authority,
+        ),
         "memory_exported",
         {"memory_count": public_payload.get("memory_count"), "profile_key": effective_profile, "content_included": False, "export_supported": False},
         trace=True,
@@ -7446,13 +8361,28 @@ async def search_conversations_ep(request: Request, q: str, profile_key: str | N
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    rows = await asyncio.to_thread(
-        _SESSIONS.search_messages,
+    try:
+        project_id, authority = await _session_request_scope(
+            request,
+            ident,
+            tenant,
+            explicit_profile=profile_key,
+        )
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
+    rows = await _session_repository_call(
+        "search_messages",
         ident.user_id,
         q,
-        project=_project_key(request, profile_key),
+        project=project_id,
         tenant_id=tenant.tenant_id,
         limit=limit,
+        authority=authority,
     )
     return {"data": rows, "summary": {"total": len(rows), "content_included": True}}
 
@@ -7469,15 +8399,28 @@ async def admin_memory_review_ep(request: Request, project: str | None = None, u
     except TenantPolicyError as e:
         return _tenant_error(e)
     try:
-        project_key, effective_profile = _memory_resolve_scope(request, project=project)
-    except ScopeResolutionError as e:
-        return _memory_scope_error(e)
+        project_key, effective_profile, authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            project=project,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
     rows = await asyncio.to_thread(
         _MEMORY.review_queue,
         tenant_id=tenant.tenant_id,
         project=project_key,
         user_id=user_id,
         limit=limit,
+        authority=authority,
     )
     if effective_profile:
         rows = [row for row in rows if not row.get("profile_key") or row.get("profile_key") == effective_profile]
@@ -7503,9 +8446,21 @@ async def admin_memory_search_ep(
     except TenantPolicyError as e:
         return _tenant_error(e)
     try:
-        project_key, effective_profile = _memory_resolve_scope(request, project=project)
-    except ScopeResolutionError as e:
-        return _memory_scope_error(e)
+        project_key, effective_profile, authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            project=project,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
     statuses = tuple(s.strip() for s in status.split(",") if s.strip()) if status else None
     rows = await asyncio.to_thread(
         _MEMORY.admin_search,
@@ -7515,6 +8470,7 @@ async def admin_memory_search_ep(
         query=q,
         statuses=statuses,
         limit=limit,
+        authority=authority,
     )
     if effective_profile:
         rows = [row for row in rows if not row.get("profile_key") or row.get("profile_key") == effective_profile]
@@ -7533,13 +8489,38 @@ async def admin_memory_export_ep(request: Request, project: str, user_id: str):
     except TenantPolicyError as e:
         return _tenant_error(e)
     try:
-        project_key, effective_profile = _memory_resolve_scope(request, project=project)
-    except ScopeResolutionError as e:
-        return _memory_scope_error(e)
-    payload = await asyncio.to_thread(_MEMORY.export_user, user_id, project_key, tenant_id=tenant.tenant_id)
+        project_key, effective_profile, authority = await _workspace_request_scope(
+            request,
+            ident,
+            tenant,
+            project=project,
+        )
+    except ScopeResolutionError as exc:
+        return _memory_scope_error(exc)
+    except WorkspaceControlError as exc:
+        return workspace_error_response(
+            request,
+            exc,
+            operation="local.state.read",
+            capability="local.state.read",
+        )
+    payload = await asyncio.to_thread(
+        _MEMORY.export_user,
+        user_id,
+        project_key,
+        tenant_id=tenant.tenant_id,
+        authority=authority,
+    )
     public_payload = _memory_metadata_export(payload)
     await _append_http_audit(
-        _admin_ctx(request, ident, tenant, thread_id="http:admin:memory", project=project_key),
+        _admin_ctx(
+            request,
+            ident,
+            tenant,
+            thread_id="http:admin:memory",
+            project=project_key,
+            authority=authority,
+        ),
         "memory_admin_exported",
         {"target_user_id": user_id, "memory_count": public_payload.get("memory_count"), "profile_key": effective_profile, "content_included": False, "export_supported": False},
         trace=True,
@@ -7558,7 +8539,7 @@ async def admin_memory_delete_ep(mem_id: int, request: Request, user_id: str, pr
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    row, error, project_key, effective_profile = await _memory_scoped_row(
+    row, error, project_key, effective_profile, authority = await _memory_scoped_row(
         request=request,
         ident=ident,
         tenant=tenant,
@@ -7575,10 +8556,18 @@ async def admin_memory_delete_ep(mem_id: int, request: Request, user_id: str, pr
         tenant_id=tenant.tenant_id,
         actor=ident.user_id,
         reason="admin_delete",
+        authority=authority,
     )
     if ok:
         await _append_http_audit(
-            _admin_ctx(request, ident, tenant, thread_id="http:admin:memory", project=project_key),
+            _admin_ctx(
+                request,
+                ident,
+                tenant,
+                thread_id="http:admin:memory",
+                project=project_key,
+                authority=authority,
+            ),
             "memory_admin_deleted",
             {"memory_id": mem_id, "target_user_id": user_id, "actor": ident.user_id, "project": project_key, "profile_key": effective_profile or (row or {}).get("profile_key"), "content_included": False},
             trace=True,
@@ -7597,7 +8586,7 @@ async def admin_memory_approve_ep(mem_id: int, body: MemoryDecisionIn, request: 
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    row, error, project_key, effective_profile = await _memory_scoped_row(
+    row, error, project_key, effective_profile, authority = await _memory_scoped_row(
         request=request,
         ident=ident,
         tenant=tenant,
@@ -7613,10 +8602,18 @@ async def admin_memory_approve_ep(mem_id: int, body: MemoryDecisionIn, request: 
         tenant_id=tenant.tenant_id,
         actor=ident.user_id,
         reason=body.reason,
+        authority=authority,
     )
     if ok:
         await _append_http_audit(
-            _admin_ctx(request, ident, tenant, thread_id="http:admin:memory", project=project_key),
+            _admin_ctx(
+                request,
+                ident,
+                tenant,
+                thread_id="http:admin:memory",
+                project=project_key,
+                authority=authority,
+            ),
             "memory_approved",
             {"memory_id": mem_id, "user_id": user_id, "project": project_key, "profile_key": effective_profile or (row or {}).get("profile_key"), "reason": body.reason, "content_included": False},
             trace=True,
@@ -7635,7 +8632,7 @@ async def admin_memory_reject_ep(mem_id: int, body: MemoryDecisionIn, request: R
         tenant = _tenant_context(ident, request)
     except TenantPolicyError as e:
         return _tenant_error(e)
-    row, error, project_key, effective_profile = await _memory_scoped_row(
+    row, error, project_key, effective_profile, authority = await _memory_scoped_row(
         request=request,
         ident=ident,
         tenant=tenant,
@@ -7651,10 +8648,18 @@ async def admin_memory_reject_ep(mem_id: int, body: MemoryDecisionIn, request: R
         tenant_id=tenant.tenant_id,
         actor=ident.user_id,
         reason=body.reason,
+        authority=authority,
     )
     if ok:
         await _append_http_audit(
-            _admin_ctx(request, ident, tenant, thread_id="http:admin:memory", project=project_key),
+            _admin_ctx(
+                request,
+                ident,
+                tenant,
+                thread_id="http:admin:memory",
+                project=project_key,
+                authority=authority,
+            ),
             "memory_rejected",
             {"memory_id": mem_id, "user_id": user_id, "project": project_key, "profile_key": effective_profile or (row or {}).get("profile_key"), "reason": body.reason, "content_included": False},
             trace=True,

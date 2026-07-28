@@ -319,7 +319,8 @@ class RunEventRepository:
         prefix = f"{alias}." if alias else ""
         return (
             f"{prefix}installation_scope_id=? and {prefix}tenant_id=? and "
-            f"{prefix}workspace_id=?"
+            f"{prefix}workspace_id=? and {prefix}project=? and "
+            f"{prefix}profile_key=? and {prefix}agent_instance_id=?"
         )
 
     @staticmethod
@@ -328,6 +329,9 @@ class RunEventRepository:
             scope["installation_scope_id"],
             scope["tenant_id"],
             scope["workspace_id"],
+            scope["project"],
+            scope["profile_key"],
+            scope["agent_instance_id"],
         )
 
     def append(self, ctx: RunContext, event_type: str, payload: dict | None = None) -> dict:
@@ -652,7 +656,13 @@ class RunEventRepository:
             ).fetchall()
         return [self._decode(r) for r in rows]
 
-    def describe_run(self, tenant_id: str, run_id: str) -> dict | None:
+    def describe_run(
+        self,
+        tenant_id: str,
+        run_id: str,
+        *,
+        authority: object | None = None,
+    ) -> dict | None:
         """Return a payload-free descriptor used for auth-before-read.
 
         This query deliberately avoids payload_json.  Scope/owner anomalies are
@@ -660,9 +670,20 @@ class RunEventRepository:
         event body is read.
         """
         tenant_id = tenant_id or "default"
+        if authority is not None:
+            scope = self._scope_values(authority)
+            if scope["tenant_id"] != tenant_id:
+                raise workspace_state_error(WORKSPACE_BINDING_MISMATCH)
+            where_sql = f"{self._scope_where()} and run_id=?"
+            params: tuple[object, ...] = (*self._scope_params(scope), run_id)
+            profile_column = "profile_key"
+        else:
+            where_sql = "tenant_id=? and run_id=? and installation_scope_id is null"
+            params = (tenant_id, run_id)
+            profile_column = "agent_profile"
         with self._conn() as c:
             row = c.execute(
-                """
+                f"""
                 select
                   run_id,
                   count(*) as event_count,
@@ -673,18 +694,18 @@ class RunEventRepository:
                   min(thread_id) as thread_id,
                   min(trace_id) as trace_id,
                   min(request_id) as request_id,
-                  min(agent_profile) as agent_profile,
+                  min({profile_column}) as agent_profile,
                   count(distinct project) as project_distinct,
                   count(distinct user_id) as owner_distinct,
                   count(distinct thread_id) as thread_distinct,
-                  count(distinct agent_profile) as profile_distinct,
+                  count(distinct {profile_column}) as profile_distinct,
                   sum(case when project is null or project='' then 1 else 0 end) as project_missing,
                   sum(case when user_id is null or user_id='' then 1 else 0 end) as owner_missing
                 from run_events
-                where tenant_id=? and run_id=? and installation_scope_id is null
+                where {where_sql}
                 group by run_id
                 """,
-                (tenant_id, run_id),
+                params,
             ).fetchone()
         if row is None:
             return None
@@ -718,9 +739,23 @@ class RunEventRepository:
             "integrity_error": ",".join(integrity) if integrity else None,
         }
 
-    def list_run_window(self, tenant_id: str, run_id: str, limit: int = 500) -> list[dict]:
+    def list_run_window(
+        self,
+        tenant_id: str,
+        run_id: str,
+        limit: int = 500,
+        *,
+        authority: object | None = None,
+    ) -> list[dict]:
         tenant_id = tenant_id or "default"
         limit = max(1, min(int(limit or 500), 500))
+        if authority is not None:
+            return self.list_by_run(
+                tenant_id,
+                run_id,
+                limit,
+                authority=authority,
+            )
         with self._conn() as c:
             rows = c.execute(
                 "select "
@@ -732,9 +767,30 @@ class RunEventRepository:
             ).fetchall()
         return [self._decode(r) for r in rows]
 
-    def list_by_thread(self, tenant_id: str, thread_id: str, limit: int = 500) -> list[dict]:
+    def list_by_thread(
+        self,
+        tenant_id: str,
+        thread_id: str,
+        limit: int = 500,
+        *,
+        authority: object | None = None,
+    ) -> list[dict]:
         tenant_id = tenant_id or "default"
         limit = max(1, min(int(limit or 500), 5000))
+        if authority is not None:
+            scope = self._scope_values(authority)
+            if scope["tenant_id"] != tenant_id:
+                raise workspace_state_error(WORKSPACE_BINDING_MISMATCH)
+            with self._conn() as c:
+                rows = c.execute(
+                    "select "
+                    + ",".join(_RUN_EVENT_V2_COLUMNS)
+                    + " from run_events where "
+                    + self._scope_where()
+                    + " and thread_id=? order by rowid limit ?",
+                    (*self._scope_params(scope), thread_id, limit),
+                ).fetchall()
+            return [self._decode(row) for row in rows]
         with self._conn() as c:
             rows = c.execute(
                 "select "
@@ -746,9 +802,33 @@ class RunEventRepository:
             ).fetchall()
         return [self._decode(r) for r in rows]
 
-    def list_recent(self, tenant_id: str, *, project: str | None = None, limit: int = 500) -> list[dict]:
+    def list_recent(
+        self,
+        tenant_id: str,
+        *,
+        project: str | None = None,
+        limit: int = 500,
+        authority: object | None = None,
+    ) -> list[dict]:
         tenant_id = tenant_id or "default"
         limit = max(1, min(int(limit or 500), 5000))
+        if authority is not None:
+            scope = self._scope_values(authority)
+            if (
+                scope["tenant_id"] != tenant_id
+                or (project is not None and project != scope["project"])
+            ):
+                raise workspace_state_error(WORKSPACE_BINDING_MISMATCH)
+            with self._conn() as c:
+                rows = c.execute(
+                    "select "
+                    + ",".join(_RUN_EVENT_V2_COLUMNS)
+                    + " from run_events where "
+                    + self._scope_where()
+                    + " order by rowid desc limit ?",
+                    (*self._scope_params(scope), limit),
+                ).fetchall()
+            return [self._decode(row) for row in reversed(rows)]
         with self._conn() as c:
             if project:
                 rows = c.execute(
@@ -803,9 +883,77 @@ class RunEventRepository:
         run_id: str | None = None,
         thread_id: str | None = None,
         limit: int = 100,
+        authority: object | None = None,
     ) -> list[dict]:
         tenant_id = tenant_id or "default"
         limit = max(1, min(int(limit or 100), 500))
+        if authority is not None:
+            scope = self._scope_values(authority)
+            if (
+                scope["tenant_id"] != tenant_id
+                or (project is not None and project != scope["project"])
+            ):
+                raise workspace_state_error(WORKSPACE_BINDING_MISMATCH)
+            where = [self._scope_where()]
+            params: list[Any] = list(self._scope_params(scope))
+            if user_id:
+                where.append("user_id=?")
+                params.append(user_id)
+            if event_type:
+                where.append("event_type=?")
+                params.append(event_type)
+            if run_id:
+                where.append("run_id=?")
+                params.append(run_id)
+            if thread_id:
+                where.append("thread_id=?")
+                params.append(thread_id)
+            where_sql = " and ".join(where)
+            with self._conn() as c:
+                groups = c.execute(
+                    f"""
+                    select
+                      run_id,
+                      min(created_at) as started_at,
+                      max(created_at) as updated_at,
+                      count(*) as event_count,
+                      max(rowid) as last_rowid
+                    from run_events
+                    where {where_sql}
+                    group by run_id
+                    order by last_rowid desc
+                    limit ?
+                    """,
+                    [*params, limit],
+                ).fetchall()
+                out = []
+                for group in groups:
+                    latest = c.execute(
+                        "select "
+                        + ",".join(_RUN_EVENT_V2_COLUMNS)
+                        + " from run_events where rowid=? and "
+                        + self._scope_where(),
+                        (group["last_rowid"], *self._scope_params(scope)),
+                    ).fetchone()
+                    latest_decoded = self._decode(latest) if latest else {}
+                    out.append(
+                        {
+                            "tenant_id": tenant_id,
+                            "run_id": group["run_id"],
+                            "thread_id": latest_decoded.get("thread_id"),
+                            "trace_id": latest_decoded.get("trace_id"),
+                            "request_id": latest_decoded.get("request_id"),
+                            "user_id": latest_decoded.get("user_id"),
+                            "project": latest_decoded.get("project"),
+                            "agent_profile": latest_decoded.get("agent_profile"),
+                            "started_at": group["started_at"],
+                            "updated_at": group["updated_at"],
+                            "event_count": int(group["event_count"] or 0),
+                            "last_event_type": latest_decoded.get("event_type"),
+                            "last_event_hash": latest_decoded.get("hash"),
+                        }
+                    )
+            return out
         where = ["tenant_id=?"]
         params: list[Any] = [tenant_id]
         if project:
