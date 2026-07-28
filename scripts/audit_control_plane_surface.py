@@ -35,9 +35,11 @@ DYNAMIC_ACTION_FAMILIES = {
 # first source extraction rather than derived at import time.
 BASELINE_ROUTE_COUNT = 141
 BASELINE_ACTION_COUNT = 151
-# Reviewed during the 04C8 community-foundation regression (2026-07-28).
-# The new HTTP action is read-only `/v1/license/status`; writable count stays 75.
-BASELINE_SURFACE_SHA256 = "fc02f24dfd84511e3fdedbcf331c8b3d78ca2517f5e8aa9bf29ad032e2bf5112"
+# Reviewed during the v0.0.2 community remediation (2026-07-28).  The
+# read-only `/v1/license/status` action remains in the inventory; strict
+# workspace authority propagation changes internal execution-surface locations
+# without adding writable HTTP actions.
+BASELINE_SURFACE_SHA256 = "38bb6426dc7d535291419c33e4cdd5dd4a23d4ba6be8aef5ebd71f72b34b1c81"
 
 
 @dataclass(frozen=True)

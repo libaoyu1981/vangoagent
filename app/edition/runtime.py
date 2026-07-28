@@ -3,6 +3,7 @@
 EDITION_NAME = "community"
 
 from app.community_edition import (
+    EDITION_STATUS_COMPATIBILITY_PATHS,
     EDITION_STATUS_PATH,
     EDITION_REPAIR_PATHS,
     CommunityDeniedError as EditionDeniedError,

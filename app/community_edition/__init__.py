@@ -6,6 +6,7 @@ installation request, import endpoint, or signing capability.
 
 from .runtime import (
     EDITION_STATUS_PATH,
+    EDITION_STATUS_COMPATIBILITY_PATHS,
     EDITION_REPAIR_PATHS,
     CommunityDeniedError,
     CommunityMiddleware,
@@ -17,6 +18,7 @@ from .runtime import (
 
 __all__ = [
     "EDITION_STATUS_PATH",
+    "EDITION_STATUS_COMPATIBILITY_PATHS",
     "EDITION_REPAIR_PATHS",
     "CommunityDeniedError",
     "CommunityMiddleware",
